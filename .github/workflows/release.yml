@@ -32,6 +32,7 @@ jobs:
         with:
           ref: master
           fetch-depth: 0
+          persist-credentials: false
 
       # ============================================================
       # 2. Sync latest upstream PonWrt
@@ -39,8 +40,15 @@ jobs:
 
       - name: Sync latest upstream PonWrt
         shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.PONWRT_SYNC_TOKEN }}
         run: |
           set -euo pipefail
+
+          if [ -z "$GH_TOKEN" ]; then
+            echo "ERROR: PONWRT_SYNC_TOKEN is missing."
+            exit 1
+          fi
 
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
@@ -59,7 +67,9 @@ jobs:
           git clean -fdx
 
           echo "========== Sync fork master =========="
-          git push origin HEAD:master --force
+          git -c credential.helper= \
+            -c 'credential.helper=!gh auth git-credential' \
+            push origin HEAD:master --force
 
           echo "========== Actual build source =========="
           git log -1 --oneline
