@@ -2,7 +2,7 @@ name: Sync upstream
 
 on:
   schedule:
-    - cron: '0 */6 * * *'
+    - cron: '15 0 * * *'
   workflow_dispatch:
 
 permissions:
@@ -13,24 +13,67 @@ jobs:
     runs-on: ubuntu-latest
 
     steps:
+      - name: Check 48-hour schedule
+        id: schedule_check
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          if [ "$GITHUB_EVENT_NAME" = "workflow_dispatch" ]; then
+            echo "run_sync=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          days=$(( $(date -u +%s) / 86400 ))
+          anchor=$(( $(date -u -d '2026-12-01' +%s) / 86400 ))
+
+          if (( (days - anchor) % 2 == 0 )); then
+            echo "run_sync=true" >> "$GITHUB_OUTPUT"
+            echo "48-hour sync scheduled."
+          else
+            echo "run_sync=false" >> "$GITHUB_OUTPUT"
+            echo "Not a sync day. Skipping."
+          fi
+
       - name: Checkout master
+        if: steps.schedule_check.outputs.run_sync == 'true'
         uses: actions/checkout@v4
         with:
           ref: master
           fetch-depth: 0
+          persist-credentials: false
 
       - name: Configure Git
+        if: steps.schedule_check.outputs.run_sync == 'true'
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
 
       - name: Fetch upstream
+        if: steps.schedule_check.outputs.run_sync == 'true'
         run: |
+          set -euo pipefail
           git remote add upstream https://github.com/pbs05/ponwrt.git
           git fetch upstream master
 
       - name: Sync master
+        if: steps.schedule_check.outputs.run_sync == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.PONWRT_SYNC_TOKEN }}
+        shell: bash
         run: |
+          set -euo pipefail
+
+          if [ -z "$GH_TOKEN" ]; then
+            echo "ERROR: PONWRT_SYNC_TOKEN is missing."
+            exit 1
+          fi
+
           git checkout master
           git reset --hard upstream/master
-          git push origin master --force
+          git -c credential.helper= \
+            -c 'credential.helper=!gh auth git-credential' \
+            push origin master --force
+
+          echo "Upstream sync completed successfully."
+          git log -1 --oneline
