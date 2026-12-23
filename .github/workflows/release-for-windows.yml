@@ -1,0 +1,2066 @@
+name: Build XG-040G-MD UBI (Local Windows)
+
+on:
+  workflow_dispatch:
+    inputs:
+      config_only:
+        description: "仅验证配置，不编译固件。"
+        required: false
+        default: false
+        type: boolean
+      build_jobs:
+        description: "并行编译任务数，0 = 使用全部可用 CPU 核心。"
+        required: false
+        default: 0
+        type: number
+      ccache_gb:
+        description: "持久化 CCache 最大容量 (GB)，默认 50。"
+        required: false
+        default: 50
+        type: number
+
+permissions:
+  contents: write
+
+concurrency:
+  group: xg040gmd-build
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Build Nokia XG-040G-MD UBI on dedicated local Windows host (Ubuntu)
+    # Do not use the existing Windows/NOVA runner. Register a Linux x64 runner
+    # inside the dedicated Ubuntu 24.04 VM (or WSL2) on the local PC.
+    # This workflow is owner-only and manual; public-repository runners still
+    # require isolation. Do not expose host drives or personal credentials.
+    if: ${{ github.event_name == 'workflow_dispatch' && github.repository == 'maerdelin/ponwrt' && github.ref == 'refs/heads/my-main' && github.actor == 'maerdelin' && github.triggering_actor == 'maerdelin' }}
+    runs-on: [self-hosted, linux, x64, ponwrt-local-windows]
+    timeout-minutes: 720
+
+    steps:
+      # The ordinary (non-root) runner user must not have passwordless sudo.
+      # Provision the required packages once as the Ubuntu VM administrator.
+      - name: Check dedicated Linux runner and provisioned host dependencies
+        shell: bash
+        env:
+          REQUESTED_BUILD_JOBS: ${{ inputs.build_jobs }}
+          REQUESTED_CCACHE_GB: ${{ inputs.ccache_gb }}
+        run: |
+          set -euo pipefail
+          test "$(id -u)" != 0
+          test "$(uname -m)" = x86_64
+          . /etc/os-release
+          test "$ID" = ubuntu
+          test "$VERSION_ID" = 24.04
+          for path in "$GITHUB_WORKSPACE" "$HOME"; do
+            case "$path" in
+              *[[:space:]]*) echo "ERROR: Linux build/cache paths cannot contain whitespace: $path"; exit 1 ;;
+            esac
+            fs="$(findmnt -n -o FSTYPE -T "$path")"
+            case "$fs" in
+              ext4|xfs|btrfs) ;;
+              *) echo "ERROR: store builds and caches on Linux-native storage, not a Windows-mounted disk ($fs)."; exit 1 ;;
+            esac
+          done
+
+          # Get the effective CPU count (including VM/WSL limits).
+          cores="$(nproc)"
+          [[ "$REQUESTED_BUILD_JOBS" =~ ^(0|[1-9][0-9]{0,3})$ ]]
+          [[ "$REQUESTED_CCACHE_GB" =~ ^[1-9][0-9]{0,3}$ ]]
+          if [ "$REQUESTED_BUILD_JOBS" = 0 ]; then
+            jobs="$cores"
+          else
+            jobs="$REQUESTED_BUILD_JOBS"
+          fi
+          if [ "$jobs" -gt "$cores" ]; then
+            echo "ERROR: requested $jobs jobs, but this Linux runner exposes $cores CPUs."
+            exit 1
+          fi
+          cache_root="$HOME/.cache/ponwrt/xg040gmd"
+          mkdir -p "$cache_root"/{dl,ccache,go-build}
+          printf 'PONWRT_BUILD_JOBS=%s\n' "$jobs" >> "$GITHUB_ENV"
+          printf 'PONWRT_CACHE_ROOT=%s\n' "$cache_root" >> "$GITHUB_ENV"
+          printf 'PONWRT_CCACHE_GB=%s\n' "$REQUESTED_CCACHE_GB" >> "$GITHUB_ENV"
+
+          echo "Available CPUs: $cores; parallel build jobs: $jobs"
+          free -h
+          df -h "$GITHUB_WORKSPACE" "$cache_root"
+          avail_kb="$(df -Pk "$GITHUB_WORKSPACE" | awk 'NR==2 {print $4}')"
+          if [ "$avail_kb" -lt 104857600 ]; then
+            echo "::warning::Less than 100 GiB free in the build filesystem; consider freeing space."
+          fi
+
+          deps=(
+            ca-certificates
+            gh
+            asciidoc
+            autoconf
+            automake
+            autopoint
+            binutils
+            bison
+            build-essential
+            bzip2
+            ccache
+            clang
+            cmake
+            cpio
+            curl
+            device-tree-compiler
+            flex
+            gawk
+            gettext
+            git
+            g++-multilib
+            gcc-multilib
+            gperf
+            help2man
+            intltool
+            libelf-dev
+            libglib2.0-dev
+            libgmp3-dev
+            libltdl-dev
+            libmpc-dev
+            libmpfr-dev
+            libncurses-dev
+            libpython3-dev
+            libreadline-dev
+            libssl-dev
+            libtool
+            libyaml-dev
+            lld
+            llvm
+            ninja-build
+            p7zip-full
+            patch
+            pkgconf
+            python3
+            python3-docutils
+            python3-pip
+            python3-ply
+            python3-pyelftools
+            qemu-utils
+            re2c
+            rsync
+            scons
+            squashfs-tools
+            subversion
+            swig
+            texinfo
+            uglifyjs
+            unzip
+            wget
+            xmlto
+            xxd
+            zlib1g-dev
+            zstd
+          )
+          # Simulation only: CI never runs sudo or changes the VM system.
+          # gh must be present before the upstream source synchronization.
+          install_hint() {
+            printf 'Run once in the Ubuntu VM as its administrator:\n'
+            printf 'sudo apt-get update && sudo apt-get install -y --no-install-recommends'
+            printf ' %s' "${deps[@]}"
+            printf '\n'
+          }
+          if ! simulated="$(LC_ALL=C apt-get -s --no-install-recommends --no-upgrade install "${deps[@]}" 2>&1)"; then
+            printf '%s\n' "$simulated"
+            install_hint
+            exit 1
+          fi
+          if grep -Eq '^(Inst|Remv) ' <<< "$simulated"; then
+            printf '%s\n' "$simulated"
+            install_hint
+            exit 1
+          fi
+          command -v gh
+          command -v ccache
+          echo "Host requirements satisfied."
+
+      # ============================================================
+      # 1. Checkout fork master
+      # ============================================================
+
+      - name: Checkout fork master
+        uses: actions/checkout@v4
+        with:
+          ref: master
+          fetch-depth: 0
+          persist-credentials: false
+
+      # ============================================================
+      # 2. Sync latest upstream PonWrt
+      # ============================================================
+
+      - name: Sync latest upstream PonWrt
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.PONWRT_SYNC_TOKEN }}
+        run: |
+          set -euo pipefail
+
+          if [ -z "$GH_TOKEN" ]; then
+            echo "ERROR: PONWRT_SYNC_TOKEN is missing."
+            exit 1
+          fi
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          git remote remove upstream 2>/dev/null || true
+          git remote add upstream https://github.com/pbs05/ponwrt.git
+
+          echo "========== Fetch upstream =========="
+          git fetch upstream master
+
+          echo "========== Latest upstream commit =========="
+          git log -1 --oneline upstream/master
+
+          git checkout master
+          git reset --hard upstream/master
+          git clean -fdx
+
+          echo "========== Sync fork master =========="
+          git -c credential.helper= \
+            -c 'credential.helper=!gh auth git-credential' \
+            push origin HEAD:master --force
+
+          echo "========== Actual build source =========="
+          git log -1 --oneline
+
+      # ============================================================
+      # 3-5. Local persistent caches (no GitHub cache upload or host cleanup)
+      # ============================================================
+
+      - name: Prepare persistent source, CCache and Go caches
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -d "$PONWRT_CACHE_ROOT/dl"
+          test -d "$PONWRT_CACHE_ROOT/ccache"
+          test -d "$PONWRT_CACHE_ROOT/go-build"
+          # Keep the build tree itself clean: the checkout's git clean -fdx
+          # removes only these links, never the real cache directories.
+          for entry in dl .ccache; do
+            if [ -d "$entry" ] && [ ! -L "$entry" ]; then
+              rmdir "$entry"
+            fi
+            test ! -e "$entry"
+            test ! -L "$entry"
+          done
+          ln -s "$PONWRT_CACHE_ROOT/dl" dl
+          ln -s "$PONWRT_CACHE_ROOT/ccache" .ccache
+          CCACHE_DIR="$PONWRT_CACHE_ROOT/ccache" ccache --max-size "${PONWRT_CCACHE_GB}G"
+          CCACHE_DIR="$PONWRT_CACHE_ROOT/ccache" ccache --show-stats
+          df -h "$PONWRT_CACHE_ROOT"
+
+      # ============================================================
+      # 6. Configure PassWall2 + iStore feeds
+      # ============================================================
+
+      - name: Configure official PassWall2 and iStore feeds
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          grep -vE \
+            '^src-git (passwall_packages|passwall2|istore) ' \
+            feeds.conf.default \
+            > /tmp/feeds.original
+
+          cat > feeds.conf.default <<'EOF'
+          src-git passwall_packages https://github.com/Openwrt-Passwall/openwrt-passwall-packages.git;main
+          src-git passwall2 https://github.com/Openwrt-Passwall/openwrt-passwall2.git;main
+          src-git istore https://github.com/linkease/istore;main
+          EOF
+
+          cat /tmp/feeds.original >> feeds.conf.default
+
+          echo "========== Feed order =========="
+          head -n 10 feeds.conf.default
+
+          test "$(sed -n '1p' feeds.conf.default)" = \
+            "src-git passwall_packages https://github.com/Openwrt-Passwall/openwrt-passwall-packages.git;main"
+
+          test "$(sed -n '2p' feeds.conf.default)" = \
+            "src-git passwall2 https://github.com/Openwrt-Passwall/openwrt-passwall2.git;main"
+
+          test "$(sed -n '3p' feeds.conf.default)" = \
+            "src-git istore https://github.com/linkease/istore;main"
+
+          echo "Feed priority OK."
+
+      # ============================================================
+      # 7. Update/install feeds
+      # ============================================================
+
+      - name: Update and install feeds
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          ./scripts/feeds update -a
+          ./scripts/feeds install -a
+
+      # ============================================================
+      # 8. Verify third-party source packages
+      # ============================================================
+
+      - name: Verify package sources
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          echo "========== iStore =========="
+          test -f package/feeds/istore/luci-app-store/Makefile
+
+          echo "========== PassWall2 =========="
+          test -f package/feeds/passwall2/luci-app-passwall2/Makefile
+
+          echo "========== PassWall2 packages =========="
+          test -f package/feeds/passwall_packages/sing-box/Makefile
+          test -f package/feeds/passwall_packages/chinadns-ng/Makefile
+          test -f package/feeds/passwall_packages/geoview/Makefile
+          test -f package/feeds/passwall_packages/tcping/Makefile
+          test -f package/feeds/passwall_packages/v2ray-geodata/Makefile
+
+          echo "========== Optional cloud mount package sources =========="
+          test -f package/feeds/packages/fuse3/Makefile
+          test -f package/feeds/packages/rclone/Makefile
+
+          echo "Third-party sources OK."
+
+      # ============================================================
+      # 9. XG-040G-MD HARDWARE SOURCE AUDIT
+      # ============================================================
+
+      - name: Verify XG-040G-MD hardware profile
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          echo "=========================================="
+          echo "XG-040G-MD DEVICE PROFILE"
+          echo "=========================================="
+
+          image_file="target/linux/airoha/image/an7581.mk"
+          test -f "$image_file"
+
+          device_block="$(
+            awk '
+              /define Device\/nokia_xg-040g-md-common/ { p=1 }
+              p { print }
+              p && /^endef$/ { exit }
+            ' "$image_file"
+          )"
+
+          echo "$device_block"
+
+          for pkg in \
+            kmod-gpio-button-hotplug \
+            kmod-leds-gpio \
+            kmod-phy-airoha-en8811h \
+            kmod-regulator-userspace-consumer \
+            kmod-usb-ledtrig-usbport \
+            kmod-usb3 \
+            kmod-airoha-en7572 \
+            kmod-airoha-xpon \
+            airoha-ponctl \
+            airoha-pond
+          do
+            if ! grep -Fq "$pkg" <<<"$device_block"; then
+              echo "ERROR: XG-040G-MD DEVICE_PACKAGES missing:"
+              echo "$pkg"
+              exit 1
+            fi
+          done
+
+          echo "XG-040G-MD DEVICE_PACKAGES OK."
+
+          # --------------------------------------------------------
+          # NPU firmware is AN7581 subtarget default
+          # --------------------------------------------------------
+
+          echo "=========================================="
+          echo "NPU FIRMWARE DEFAULT"
+          echo "=========================================="
+
+          target_file="target/linux/airoha/an7581/target.mk"
+
+          test -f "$target_file"
+
+          grep -Fq \
+            'airoha-en7581-npu-firmware' \
+            "$target_file"
+
+          echo "AN7581 NPU firmware default OK."
+
+          # --------------------------------------------------------
+          # Kernel built-in hardware drivers
+          # --------------------------------------------------------
+
+          echo "=========================================="
+          echo "AN7581 BUILT-IN DRIVERS"
+          echo "=========================================="
+
+          mapfile -t kernel_cfg_candidates < <(
+            grep -l \
+              '^CONFIG_NET_AIROHA_NPU=y$' \
+              target/linux/airoha/an7581/config-* \
+              2>/dev/null || true
+          )
+
+          if [ "${#kernel_cfg_candidates[@]}" -ne 1 ]; then
+            echo "ERROR: unable to identify exactly one AN7581 kernel config."
+            printf '%s\n' "${kernel_cfg_candidates[@]}"
+            exit 1
+          fi
+
+          kernel_cfg="${kernel_cfg_candidates[0]}"
+
+          echo "Kernel config:"
+          echo "$kernel_cfg"
+
+          for symbol in \
+            CONFIG_NET_VENDOR_AIROHA \
+            CONFIG_NET_AIROHA \
+            CONFIG_NET_AIROHA_NPU \
+            CONFIG_NET_DSA \
+            CONFIG_NET_DEVLINK \
+            CONFIG_PCS_AIROHA \
+            CONFIG_PCS_AIROHA_AN7581 \
+            CONFIG_PHYLIB \
+            CONFIG_PHYLINK \
+            CONFIG_FIXED_PHY \
+            CONFIG_SWPHY
+          do
+            if ! grep -q "^${symbol}=y$" "$kernel_cfg"; then
+              echo "ERROR: required kernel driver missing:"
+              echo "$symbol"
+              exit 1
+            fi
+          done
+
+          echo "Airoha Ethernet/NPU/PCS/DSA drivers OK."
+
+          # --------------------------------------------------------
+          # PON / WAN path
+          # --------------------------------------------------------
+
+          echo "=========================================="
+          echo "PON / WAN DTS"
+          echo "=========================================="
+
+          common_dts="target/linux/airoha/dts/an758x-nokia_xg-040g-common.dtsi"
+
+          test -f "$common_dts"
+
+          grep -Fq '&npu {' "$common_dts"
+          grep -Fq '&pon_pcs {' "$common_dts"
+          grep -Fq '&xpon_mac {' "$common_dts"
+
+          grep -Fq \
+            'data-path = <&gdm2>;' \
+            "$common_dts"
+
+          grep -Fq \
+            'airoha,pon-data-path;' \
+            "$common_dts"
+
+          grep -Fq \
+            '&gdm2 {' \
+            "$common_dts"
+
+          echo "PON -> XPON MAC -> GDM2 path OK."
+
+          # --------------------------------------------------------
+          # EN7572 + EN8811H + LAN
+          # --------------------------------------------------------
+
+          echo "=========================================="
+          echo "EN7572 / EN8811H / LAN DTS"
+          echo "=========================================="
+
+          md_dts="target/linux/airoha/dts/an7581-nokia_xg-040g-md-common.dtsi"
+
+          test -f "$md_dts"
+
+          grep -Fq \
+            'en7572: optical-front-end@50' \
+            "$md_dts"
+
+          grep -Fq \
+            'compatible = "airoha,en7572";' \
+            "$md_dts"
+
+          grep -Fq \
+            'en8811: ethernet-phy@f' \
+            "$md_dts"
+
+          grep -Fq \
+            'compatible = "ethernet-phy-id03a2.a411";' \
+            "$md_dts"
+
+          grep -Fq \
+            '&gdm4 {' \
+            "$md_dts"
+
+          grep -Fq \
+            'openwrt,netdev-name = "lan1";' \
+            "$md_dts"
+
+          grep -Fq \
+            'phy-handle = <&en8811>;' \
+            "$md_dts"
+
+          grep -Fq \
+            'phy-mode = "2500base-x";' \
+            "$md_dts"
+
+          grep -Fq 'label = "lan2";' "$md_dts"
+          grep -Fq 'label = "lan3";' "$md_dts"
+          grep -Fq 'label = "lan4";' "$md_dts"
+
+          echo "LAN1 EN8811H 2.5G path OK."
+          echo "LAN2/LAN3/LAN4 switch ports OK."
+
+          # --------------------------------------------------------
+          # Default network mapping
+          # --------------------------------------------------------
+
+          echo "=========================================="
+          echo "DEFAULT NETWORK MAPPING"
+          echo "=========================================="
+
+          board_network="target/linux/airoha/an7581/base-files/etc/board.d/02_network"
+
+          test -f "$board_network"
+
+          grep -Fq \
+            'nokia,xg-040g-md-ubi' \
+            "$board_network"
+
+          grep -Fq \
+            'ucidef_set_interfaces_lan_wan "lan1 lan2 lan3 lan4" "pon0"' \
+            "$board_network"
+
+          echo "LAN: lan1 lan2 lan3 lan4"
+          echo "WAN: pon0"
+
+          echo "=========================================="
+          echo "HARDWARE SOURCE AUDIT PASSED"
+          echo "=========================================="
+
+      # ============================================================
+      # 10. Signing key
+      # ============================================================
+
+      - name: Load repository signing key
+        shell: bash
+        env:
+          PONWRT_APK_PRIVATE_KEY: ${{ secrets.PONWRT_APK_PRIVATE_KEY }}
+        run: |
+          set -euo pipefail
+
+          if [ -n "$PONWRT_APK_PRIVATE_KEY" ]; then
+            umask 077
+
+            printf '%s\n' \
+              "$PONWRT_APK_PRIVATE_KEY" \
+              > private-key.pem
+
+            openssl ec \
+              -in private-key.pem \
+              -pubout \
+              -out public-key.pem
+          fi
+
+      # ============================================================
+      # 11. Default IP + hostname
+      # ============================================================
+
+      - name: Set default LAN IP and hostname
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          python3 <<'PY'
+          from pathlib import Path
+
+          path = Path("package/base-files/files/bin/config_generate")
+          data = path.read_text()
+
+          replacements = [
+              (
+                  'lan) ipad=${ipaddr:-"192.168.1.1"} ;;',
+                  'lan) ipad=${ipaddr:-"192.168.2.1"} ;;'
+              ),
+              (
+                  "set system.@system[-1].hostname='ponwrt'",
+                  "set system.@system[-1].hostname='ImmortalWrt'"
+              ),
+          ]
+
+          for old, new in replacements:
+              count = data.count(old)
+
+              if count != 1:
+                  raise SystemExit(
+                      f"ERROR: expected exactly one occurrence of {old!r}, "
+                      f"found {count}"
+                  )
+
+              data = data.replace(old, new, 1)
+
+          path.write_text(data)
+          PY
+
+          grep -F \
+            'lan) ipad=${ipaddr:-"192.168.2.1"} ;;' \
+            package/base-files/files/bin/config_generate
+
+          grep -F \
+            "set system.@system[-1].hostname='ImmortalWrt'" \
+            package/base-files/files/bin/config_generate
+
+          if grep -Fq \
+            'lan) ipad=${ipaddr:-"192.168.1.1"} ;;' \
+            package/base-files/files/bin/config_generate; then
+            echo "ERROR: old LAN IP remains."
+            exit 1
+          fi
+
+          if grep -Fq \
+            "set system.@system[-1].hostname='ponwrt'" \
+            package/base-files/files/bin/config_generate; then
+            echo "ERROR: old hostname remains."
+            exit 1
+          fi
+
+          echo "LAN IP = 192.168.2.1"
+          echo "Hostname = ImmortalWrt"
+
+      # ============================================================
+      # 12. Branding
+      # ============================================================
+
+      - name: Set Argon brand to ImmortalWrt
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          header="feeds/luci/themes/luci-theme-argon/ucode/template/themes/argon/header.ut"
+
+          test -f "$header"
+
+          if grep -q '{{ hostname }}' "$header"; then
+            sed -i 's/{{ hostname }}/ImmortalWrt/g' "$header"
+          fi
+
+          grep -q 'ImmortalWrt' "$header"
+
+      - name: Set firmware brand to ImmortalWrt
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          python3 <<'PY'
+          from pathlib import Path
+
+          path = Path("include/version.mk")
+          data = path.read_text()
+
+          old = "VERSION_DIST:=$(if $(VERSION_DIST),$(VERSION_DIST),PonWrt)"
+          new = "VERSION_DIST:=$(if $(VERSION_DIST),$(VERSION_DIST),ImmortalWrt)"
+
+          if old in data:
+              data = data.replace(old, new, 1)
+              path.write_text(data)
+
+          if new not in path.read_text():
+              raise SystemExit(
+                  "ERROR: VERSION_DIST was not set to ImmortalWrt"
+              )
+          PY
+
+          grep 'VERSION_DIST:=' include/version.mk
+
+      # ============================================================
+      # 13. Custom config
+      # ============================================================
+
+      - name: Create XG-040G-MD custom config
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          cat > /tmp/xg040gmd.config <<'EOF'
+
+          # ========================================================
+          # TARGET
+          # ========================================================
+
+          CONFIG_TARGET_DEVICE_airoha_an7581_DEVICE_nokia_xg-040g-md-ubi=y
+
+          # ========================================================
+          # OPENCLASH OFF
+          # ========================================================
+
+          # CONFIG_PACKAGE_luci-app-openclash is not set
+
+          # ========================================================
+          # PASSWALL V1 OFF
+          # ========================================================
+
+          # CONFIG_PACKAGE_luci-app-passwall is not set
+
+          # ========================================================
+          # ISTORE
+          # ========================================================
+
+          CONFIG_PACKAGE_luci-app-store=y
+          CONFIG_PACKAGE_xz-utils=y
+
+          # ========================================================
+          # WIREGUARD
+          # ========================================================
+
+          CONFIG_PACKAGE_kmod-wireguard=y
+          CONFIG_PACKAGE_wireguard-tools=y
+          CONFIG_PACKAGE_luci-proto-wireguard=y
+
+          # ========================================================
+          # PASSWALL2
+          # SingBox only + nftables
+          # ========================================================
+
+          CONFIG_PACKAGE_luci-app-passwall2=y
+          CONFIG_PACKAGE_luci-i18n-passwall2-zh-cn=y
+
+          # CONFIG_PACKAGE_luci-app-passwall2_Basic_Core_Xray is not set
+          CONFIG_PACKAGE_luci-app-passwall2_Basic_Core_SingBox=y
+          # CONFIG_PACKAGE_luci-app-passwall2_Basic_Core_All is not set
+
+          # CONFIG_PACKAGE_luci-app-passwall2_Iptables_Transparent_Proxy is not set
+          CONFIG_PACKAGE_luci-app-passwall2_Nftables_Transparent_Proxy=y
+
+          # CONFIG_PACKAGE_luci-app-passwall2_INCLUDE_Haproxy is not set
+          # CONFIG_PACKAGE_luci-app-passwall2_INCLUDE_Shadowsocks_Rust_Client is not set
+          # CONFIG_PACKAGE_luci-app-passwall2_INCLUDE_Shadowsocks_Rust_Server is not set
+          # CONFIG_PACKAGE_luci-app-passwall2_INCLUDE_ShadowsocksR_Libev_Client is not set
+          # CONFIG_PACKAGE_luci-app-passwall2_INCLUDE_ShadowsocksR_Libev_Server is not set
+          # CONFIG_PACKAGE_luci-app-passwall2_INCLUDE_Simple_Obfs is not set
+          # CONFIG_PACKAGE_luci-app-passwall2_INCLUDE_V2ray_Plugin is not set
+
+          # ========================================================
+          # SAMBA
+          # ========================================================
+
+          CONFIG_PACKAGE_samba4-server=y
+          CONFIG_PACKAGE_luci-app-samba4=y
+          CONFIG_PACKAGE_luci-i18n-samba4-zh-cn=y
+
+          # ========================================================
+          # OPTIONAL CLOUD MOUNTS: build APKs, do not preinstall
+          # ========================================================
+
+          CONFIG_PACKAGE_kmod-fuse=m
+          CONFIG_PACKAGE_libfuse3=m
+          CONFIG_PACKAGE_fuse3-utils=m
+          CONFIG_PACKAGE_rclone=m
+
+          # Local build acceleration only; no runtime package changes.
+          CONFIG_DEVEL=y
+          CONFIG_CCACHE=y
+          CONFIG_CCACHE_DIR=""
+          CONFIG_DOWNLOAD_FOLDER=""
+
+          EOF
+
+      # ============================================================
+      # 14. Merge config + dynamically keep ONE target only
+      # ============================================================
+
+      - name: Configure XG-040G-MD only
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          ./scripts/kconfig.pl + \
+            configs/an7581.config \
+            + \
+            configs/release.config \
+            /tmp/xg040gmd.config \
+            > .config
+
+          echo "=========================================="
+          echo "TARGETS BEFORE FILTERING"
+          echo "=========================================="
+
+          grep \
+            '^CONFIG_TARGET_DEVICE_airoha_an7581_DEVICE_.*=y$' \
+            .config || true
+
+          python3 <<'PY'
+          from pathlib import Path
+          import re
+
+          path = Path(".config")
+          lines = path.read_text().splitlines()
+
+          wanted = (
+              "CONFIG_TARGET_DEVICE_airoha_an7581_DEVICE_"
+              "nokia_xg-040g-md-ubi"
+          )
+
+          target_re = re.compile(
+              r"^(CONFIG_TARGET_DEVICE_airoha_an7581_DEVICE_.+)=y$"
+          )
+
+          output = []
+          wanted_written = False
+
+          for line in lines:
+              match = target_re.match(line)
+
+              if match:
+                  symbol = match.group(1)
+
+                  if symbol == wanted:
+                      if not wanted_written:
+                          output.append(f"{wanted}=y")
+                          wanted_written = True
+                  else:
+                      output.append(f"# {symbol} is not set")
+
+                  continue
+
+              if line == f"# {wanted} is not set":
+                  if not wanted_written:
+                      output.append(f"{wanted}=y")
+                      wanted_written = True
+                  continue
+
+              if line == f"{wanted}=y":
+                  if not wanted_written:
+                      output.append(line)
+                      wanted_written = True
+                  continue
+
+              output.append(line)
+
+          if not wanted_written:
+              output.append(f"{wanted}=y")
+
+          path.write_text("\n".join(output) + "\n")
+          PY
+
+          echo "=========================================="
+          echo "TARGETS AFTER FILTERING"
+          echo "=========================================="
+
+          grep \
+            -E '^(CONFIG_TARGET_DEVICE_airoha_an7581_DEVICE_.*=y|# CONFIG_TARGET_DEVICE_airoha_an7581_DEVICE_.* is not set)$' \
+            .config || true
+
+          make defconfig
+
+          echo "=========================================="
+          echo "FINAL ENABLED TARGET"
+          echo "=========================================="
+
+          mapfile -t enabled_targets < <(
+            grep \
+              '^CONFIG_TARGET_DEVICE_airoha_an7581_DEVICE_.*=y$' \
+              .config
+          )
+
+          printf '%s\n' "${enabled_targets[@]}"
+
+          if [ "${#enabled_targets[@]}" -ne 1 ]; then
+            echo "ERROR: expected exactly one AN7581 target."
+            echo "Found: ${#enabled_targets[@]}"
+            exit 1
+          fi
+
+          expected_target='CONFIG_TARGET_DEVICE_airoha_an7581_DEVICE_nokia_xg-040g-md-ubi=y'
+
+          if [ "${enabled_targets[0]}" != "$expected_target" ]; then
+            echo "ERROR: wrong target selected."
+            echo "Expected:"
+            echo "$expected_target"
+            echo "Actual:"
+            echo "${enabled_targets[0]}"
+            exit 1
+          fi
+
+          echo "ONLY Nokia XG-040G-MD UBI selected."
+
+      # ============================================================
+      # 15. Strict .config verification
+      # ============================================================
+
+      - name: Verify final configuration
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          require_package_selected()
+          {
+            local pkg="$1"
+
+            if ! grep -Eq \
+              "^CONFIG_PACKAGE_${pkg}=(y|m)$" \
+              .config; then
+
+              echo "ERROR: required package not selected:"
+              echo "$pkg"
+              exit 1
+            fi
+
+            grep -E \
+              "^CONFIG_PACKAGE_${pkg}=(y|m)$" \
+              .config
+          }
+
+          echo "=========================================="
+          echo "TARGET"
+          echo "=========================================="
+
+          mapfile -t enabled_targets < <(
+            grep \
+              '^CONFIG_TARGET_DEVICE_airoha_an7581_DEVICE_.*=y$' \
+              .config
+          )
+
+          printf '%s\n' "${enabled_targets[@]}"
+
+          if [ "${#enabled_targets[@]}" -ne 1 ]; then
+            echo "ERROR: expected exactly one AN7581 device."
+            exit 1
+          fi
+
+          test \
+            "${enabled_targets[0]}" = \
+            'CONFIG_TARGET_DEVICE_airoha_an7581_DEVICE_nokia_xg-040g-md-ubi=y'
+
+          echo "Target OK."
+
+          # --------------------------------------------------------
+          # NPU / PPE
+          # --------------------------------------------------------
+
+          echo "=========================================="
+          echo "NPU / PPE"
+          echo "=========================================="
+
+          require_package_selected \
+            "airoha-en7581-npu-firmware"
+
+          require_package_selected \
+            "kmod-nf-conntrack-bridge"
+
+          require_package_selected \
+            "kmod-nf-flow"
+
+          require_package_selected \
+            "kmod-nft-offload"
+
+          # --------------------------------------------------------
+          # 2.5G LAN1
+          # --------------------------------------------------------
+
+          echo "=========================================="
+          echo "LAN1 2.5G / EN8811H"
+          echo "=========================================="
+
+          require_package_selected \
+            "kmod-phy-airoha-en8811h"
+
+          require_package_selected \
+            "airoha-en8811h-firmware"
+
+          require_package_selected \
+            "kmod-libphy"
+
+          # --------------------------------------------------------
+          # PON
+          # --------------------------------------------------------
+
+          echo "=========================================="
+          echo "PON HARDWARE"
+          echo "=========================================="
+
+          require_package_selected \
+            "kmod-airoha-en7572"
+
+          require_package_selected \
+            "kmod-airoha-pon-frontend"
+
+          require_package_selected \
+            "kmod-airoha-xpon"
+
+          require_package_selected \
+            "airoha-ponctl"
+
+          require_package_selected \
+            "airoha-pond"
+
+          # --------------------------------------------------------
+          # Board supporting drivers
+          # --------------------------------------------------------
+
+          echo "=========================================="
+          echo "BOARD SUPPORT"
+          echo "=========================================="
+
+          require_package_selected \
+            "kmod-gpio-button-hotplug"
+
+          require_package_selected \
+            "kmod-leds-gpio"
+
+          require_package_selected \
+            "kmod-regulator-userspace-consumer"
+
+          require_package_selected \
+            "kmod-usb3"
+
+          require_package_selected \
+            "kmod-usb-ledtrig-usbport"
+
+          require_package_selected \
+            "fitblk"
+
+          # --------------------------------------------------------
+          # OpenClash disabled
+          # --------------------------------------------------------
+
+          echo "=========================================="
+          echo "OPENCLASH"
+          echo "=========================================="
+
+          if grep -q \
+            '^CONFIG_PACKAGE_luci-app-openclash=y$' \
+            .config; then
+
+            echo "ERROR: OpenClash is enabled."
+            exit 1
+          fi
+
+          echo "OpenClash disabled."
+
+          # --------------------------------------------------------
+          # iStore
+          # --------------------------------------------------------
+
+          echo "=========================================="
+          echo "ISTORE"
+          echo "=========================================="
+
+          grep '^CONFIG_PACKAGE_luci-app-store=y$' .config
+          grep '^CONFIG_PACKAGE_xz-utils=y$' .config
+
+          # --------------------------------------------------------
+          # WireGuard
+          # --------------------------------------------------------
+
+          echo "=========================================="
+          echo "WIREGUARD"
+          echo "=========================================="
+
+          grep '^CONFIG_PACKAGE_kmod-wireguard=y$' .config
+          grep '^CONFIG_PACKAGE_wireguard-tools=y$' .config
+          grep '^CONFIG_PACKAGE_luci-proto-wireguard=y$' .config
+          grep '^CONFIG_PACKAGE_luci-lib-uqr=y$' .config
+          grep '^CONFIG_PACKAGE_resolveip=y$' .config
+
+          # --------------------------------------------------------
+          # PassWall2
+          # --------------------------------------------------------
+
+          echo "=========================================="
+          echo "PASSWALL2"
+          echo "=========================================="
+
+          grep '^CONFIG_PACKAGE_luci-app-passwall2=y$' .config
+          grep '^CONFIG_PACKAGE_luci-i18n-passwall2-zh-cn=y$' .config
+
+          grep \
+            '^CONFIG_PACKAGE_luci-app-passwall2_Basic_Core_SingBox=y$' \
+            .config
+
+          grep '^CONFIG_PACKAGE_sing-box=y$' .config
+
+          grep \
+            '^CONFIG_PACKAGE_luci-app-passwall2_Nftables_Transparent_Proxy=y$' \
+            .config
+
+          for option in \
+            CONFIG_PACKAGE_luci-app-passwall2_Basic_Core_Xray \
+            CONFIG_PACKAGE_luci-app-passwall2_Basic_Core_All \
+            CONFIG_PACKAGE_luci-app-passwall2_Iptables_Transparent_Proxy \
+            CONFIG_PACKAGE_luci-app-passwall2_INCLUDE_Haproxy \
+            CONFIG_PACKAGE_luci-app-passwall2_INCLUDE_Shadowsocks_Rust_Client \
+            CONFIG_PACKAGE_luci-app-passwall2_INCLUDE_Shadowsocks_Rust_Server \
+            CONFIG_PACKAGE_luci-app-passwall2_INCLUDE_ShadowsocksR_Libev_Client \
+            CONFIG_PACKAGE_luci-app-passwall2_INCLUDE_ShadowsocksR_Libev_Server \
+            CONFIG_PACKAGE_luci-app-passwall2_INCLUDE_Simple_Obfs \
+            CONFIG_PACKAGE_luci-app-passwall2_INCLUDE_V2ray_Plugin
+          do
+            if grep -q "^${option}=y$" .config; then
+              echo "ERROR: unexpected PassWall2 option:"
+              echo "$option"
+              exit 1
+            fi
+          done
+
+          for pkg in \
+            coreutils \
+            coreutils-base64 \
+            coreutils-nohup \
+            coreutils-timeout \
+            curl \
+            ip-full \
+            libuci-lua \
+            lua \
+            luci-compat \
+            luci-lib-jsonc \
+            lyaml \
+            resolveip \
+            tcping \
+            geoview \
+            v2ray-geoip \
+            v2ray-geosite \
+            unzip
+          do
+            require_package_selected "$pkg"
+          done
+
+          # --------------------------------------------------------
+          # Firewall / nftables
+          # --------------------------------------------------------
+
+          echo "=========================================="
+          echo "FIREWALL4 / NFTABLES"
+          echo "=========================================="
+
+          grep '^CONFIG_PACKAGE_firewall4=y$' .config
+          grep '^CONFIG_PACKAGE_chinadns-ng=y$' .config
+
+          grep '^CONFIG_PACKAGE_dnsmasq-full=y$' .config
+          grep '^CONFIG_PACKAGE_dnsmasq_full_nftset=y$' .config
+
+          grep '^CONFIG_PACKAGE_nftables-json=y$' .config
+
+          grep '^CONFIG_PACKAGE_kmod-nft-socket=y$' .config
+          grep '^CONFIG_PACKAGE_kmod-nft-tproxy=y$' .config
+          grep '^CONFIG_PACKAGE_kmod-nft-nat=y$' .config
+
+          # --------------------------------------------------------
+          # PON UI
+          # --------------------------------------------------------
+
+          echo "=========================================="
+          echo "PON SOFTWARE"
+          echo "=========================================="
+
+          grep '^CONFIG_PACKAGE_airoha-pon-debug=y$' .config
+          grep '^CONFIG_PACKAGE_airoha-ponctl=y$' .config
+          grep '^CONFIG_PACKAGE_airoha-pond=y$' .config
+
+          grep '^CONFIG_PACKAGE_luci-app-pon=y$' .config
+          grep '^CONFIG_PACKAGE_luci-i18n-pon-zh-cn=y$' .config
+
+          # --------------------------------------------------------
+          # Samba
+          # --------------------------------------------------------
+
+          echo "=========================================="
+          echo "SAMBA"
+          echo "=========================================="
+
+          grep '^CONFIG_PACKAGE_samba4-server=y$' .config
+          grep '^CONFIG_PACKAGE_luci-app-samba4=y$' .config
+          grep '^CONFIG_PACKAGE_luci-i18n-samba4-zh-cn=y$' .config
+
+          # --------------------------------------------------------
+          # Chinese
+          # --------------------------------------------------------
+
+          echo "=========================================="
+          echo "SIMPLIFIED CHINESE"
+          echo "=========================================="
+
+          grep '^CONFIG_LUCI_LANG_zh_Hans=y$' .config
+
+          grep '^CONFIG_PACKAGE_luci-i18n-base-zh-cn=y$' .config
+          grep '^CONFIG_PACKAGE_luci-i18n-pon-zh-cn=y$' .config
+          grep '^CONFIG_PACKAGE_luci-i18n-passwall2-zh-cn=y$' .config
+          grep '^CONFIG_PACKAGE_luci-i18n-samba4-zh-cn=y$' .config
+
+          # --------------------------------------------------------
+          # IP / hostname
+          # --------------------------------------------------------
+
+          echo "=========================================="
+          echo "DEFAULT IP / HOSTNAME"
+          echo "=========================================="
+
+          grep -F \
+            'lan) ipad=${ipaddr:-"192.168.2.1"} ;;' \
+            package/base-files/files/bin/config_generate
+
+          grep -F \
+            "set system.@system[-1].hostname='ImmortalWrt'" \
+            package/base-files/files/bin/config_generate
+
+          echo "========== Local compiler and source caches =========="
+          grep -Fx 'CONFIG_DEVEL=y' .config
+          grep -Fx 'CONFIG_CCACHE=y' .config
+          grep -Fx 'CONFIG_CCACHE_DIR=""' .config
+          grep -Fx 'CONFIG_DOWNLOAD_FOLDER=""' .config
+          test "$(realpath dl)" = "$PONWRT_CACHE_ROOT/dl"
+          test "$(realpath .ccache)" = "$PONWRT_CACHE_ROOT/ccache"
+
+          echo "========== Optional cloud mount APKs (not in firmware) =========="
+          grep -Fx 'CONFIG_USE_APK=y' .config
+          grep -Fx 'CONFIG_SIGNED_PACKAGES=y' .config
+          grep -Fx 'CONFIG_SIGN_EACH_PACKAGE=y' .config
+          for pkg in kmod-fuse libfuse3 fuse3-utils rclone; do
+            grep -Fx "CONFIG_PACKAGE_${pkg}=m" .config
+          done
+
+          echo "=========================================="
+          echo "ALL PRE-BUILD CHECKS PASSED"
+          echo "=========================================="
+
+      # ============================================================
+      # 16. Config-only mode
+      # ============================================================
+
+      - name: Upload build config
+        if: ${{ inputs.config_only }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: xg040gmd-build-config
+          path: .config
+          include-hidden-files: true
+          retention-days: 7
+
+      # ============================================================
+      # 17. Download
+      # ============================================================
+
+      - name: Download sources
+        if: ${{ !inputs.config_only }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          make download -j"$PONWRT_BUILD_JOBS"
+
+      # ============================================================
+      # 18. Build
+      # ============================================================
+
+      - name: Build firmware
+        if: ${{ !inputs.config_only }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          make -j"$PONWRT_BUILD_JOBS" GO_BUILD_CACHE_DIR="$PONWRT_CACHE_ROOT/go-build"
+          CCACHE_DIR="$PONWRT_CACHE_ROOT/ccache" ccache --show-stats
+
+      # ============================================================
+      # 19. Verify XG-040G-MD PER-DEVICE ROOTFS
+      #
+      # This is the important fix.
+      #
+      # Do NOT use the generic an7581.manifest to decide whether
+      # DEVICE_PACKAGES such as EN8811H / EN7572 are present.
+      #
+      # OpenWrt TARGET_PER_DEVICE_ROOTFS builds a target-dir-<id>
+      # for the selected device. We inspect that actual rootfs.
+      # ============================================================
+
+      - name: Verify XG-040G-MD hardware files in device rootfs
+        if: ${{ !inputs.config_only }}
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          echo "=========================================="
+          echo "PER-DEVICE ROOTFS HARDWARE AUDIT"
+          echo "=========================================="
+
+          rootfs_has_required_hardware()
+          {
+            local root="$1"
+
+            # ------------------------------------------------------
+            # NPU firmware
+            # ------------------------------------------------------
+
+            test -s \
+              "$root/lib/firmware/airoha/en7581_npu_data.bin" \
+              || return 1
+
+            test -s \
+              "$root/lib/firmware/airoha/en7581_npu_rv32.bin" \
+              || return 1
+
+            # ------------------------------------------------------
+            # EN8811H 2.5G firmware
+            # ------------------------------------------------------
+
+            test -s \
+              "$root/lib/firmware/airoha/EthMD32.dm.bin" \
+              || return 1
+
+            test -s \
+              "$root/lib/firmware/airoha/EthMD32.DSP.bin" \
+              || return 1
+
+            # ------------------------------------------------------
+            # EN7572 optical frontend firmware
+            # ------------------------------------------------------
+
+            test -s \
+              "$root/lib/firmware/airoha/en7572/A60993.elf.pm" \
+              || return 1
+
+            test -s \
+              "$root/lib/firmware/airoha/en7572/A60993.elf.dm" \
+              || return 1
+
+            # ------------------------------------------------------
+            # EN8811H 2.5G PHY kernel module
+            # ------------------------------------------------------
+
+            find \
+              "$root/lib/modules" \
+              -type f \
+              -name 'air_en8811h.ko*' \
+              -print -quit \
+              | grep -q . \
+              || return 1
+
+            # ------------------------------------------------------
+            # PON frontend core
+            # ------------------------------------------------------
+
+            find \
+              "$root/lib/modules" \
+              -type f \
+              -name 'airoha-pon-frontend-core.ko*' \
+              -print -quit \
+              | grep -q . \
+              || return 1
+
+            # ------------------------------------------------------
+            # EN7572 driver
+            # ------------------------------------------------------
+
+            find \
+              "$root/lib/modules" \
+              -type f \
+              -name 'airoha-en7572.ko*' \
+              -print -quit \
+              | grep -q . \
+              || return 1
+
+            # ------------------------------------------------------
+            # XPON driver
+            # ------------------------------------------------------
+
+            find \
+              "$root/lib/modules" \
+              -type f \
+              -name 'airoha-xpon.ko*' \
+              -print -quit \
+              | grep -q . \
+              || return 1
+
+            return 0
+          }
+
+          print_required_hardware()
+          {
+            local root="$1"
+
+            echo "========== NPU firmware =========="
+            ls -lh \
+              "$root/lib/firmware/airoha/en7581_npu_data.bin" \
+              "$root/lib/firmware/airoha/en7581_npu_rv32.bin"
+
+            echo "========== EN8811H firmware =========="
+            ls -lh \
+              "$root/lib/firmware/airoha/EthMD32.dm.bin" \
+              "$root/lib/firmware/airoha/EthMD32.DSP.bin"
+
+            echo "========== EN7572 firmware =========="
+            ls -lh \
+              "$root/lib/firmware/airoha/en7572/A60993.elf.pm" \
+              "$root/lib/firmware/airoha/en7572/A60993.elf.dm"
+
+            echo "========== EN8811H module =========="
+            find \
+              "$root/lib/modules" \
+              -type f \
+              -name 'air_en8811h.ko*' \
+              -print
+
+            echo "========== PON frontend module =========="
+            find \
+              "$root/lib/modules" \
+              -type f \
+              -name 'airoha-pon-frontend-core.ko*' \
+              -print
+
+            echo "========== EN7572 module =========="
+            find \
+              "$root/lib/modules" \
+              -type f \
+              -name 'airoha-en7572.ko*' \
+              -print
+
+            echo "========== XPON module =========="
+            find \
+              "$root/lib/modules" \
+              -type f \
+              -name 'airoha-xpon.ko*' \
+              -print
+          }
+
+          # --------------------------------------------------------
+          # Preferred method:
+          # inspect OpenWrt per-device target-dir directly
+          # --------------------------------------------------------
+
+          mapfile -t root_dirs < <(
+            find build_dir \
+              -type d \
+              -name 'target-dir-*' \
+              -print \
+              2>/dev/null || true
+          )
+
+          echo "Found ${#root_dirs[@]} per-device target directories."
+
+          matched_root=""
+
+          for root in "${root_dirs[@]}"; do
+            echo "Checking:"
+            echo "$root"
+
+            if rootfs_has_required_hardware "$root"; then
+              matched_root="$root"
+              break
+            fi
+          done
+
+          # --------------------------------------------------------
+          # Fallback:
+          # inspect generated per-device SquashFS images directly
+          # if target-dir is unavailable.
+          # --------------------------------------------------------
+
+          if [ -z "$matched_root" ]; then
+
+            echo "No matching target-dir found."
+            echo "Trying generated SquashFS images."
+
+            mapfile -t squashfs_images < <(
+              find build_dir \
+                -type f \
+                \( \
+                  -name 'root.squashfs+pkg=*' \
+                  -o -name 'root.squashfs.*' \
+                \) \
+                -print \
+                2>/dev/null || true
+            )
+
+            echo "Found ${#squashfs_images[@]} SquashFS candidates."
+
+            index=0
+
+            for image in "${squashfs_images[@]}"; do
+
+              index=$((index + 1))
+
+              extract_dir="/tmp/xg040gmd-rootfs-${index}"
+
+              rm -rf "$extract_dir"
+
+              echo "Checking SquashFS:"
+              echo "$image"
+
+              if ! unsquashfs \
+                -d "$extract_dir" \
+                "$image" \
+                >/dev/null 2>&1; then
+                continue
+              fi
+
+              if rootfs_has_required_hardware "$extract_dir"; then
+                matched_root="$extract_dir"
+                break
+              fi
+
+              rm -rf "$extract_dir"
+            done
+          fi
+
+          if [ -z "$matched_root" ]; then
+            echo "=========================================="
+            echo "ERROR:"
+            echo "No XG-040G-MD per-device rootfs contains"
+            echo "all required hardware drivers/firmware."
+            echo "=========================================="
+            exit 1
+          fi
+
+          echo "=========================================="
+          echo "MATCHED XG-040G-MD ROOTFS"
+          echo "=========================================="
+
+          echo "$matched_root"
+
+          print_required_hardware "$matched_root"
+
+          # Optional cloud mount packages must not be in the actual device rootfs.
+          for path in usr/bin/fusermount3 usr/sbin/mount.fuse3 usr/bin/rclone; do
+            test ! -e "$matched_root/$path" || {
+              echo "ERROR: unexpectedly preinstalled: $path"
+              exit 1
+            }
+          done
+          test -z "$(find "$matched_root/lib/modules" -type f -name 'fuse.ko*' -print -quit)"
+          test -z "$(find "$matched_root/usr/lib" -name 'libfuse3.so*' -print -quit)"
+          printf 'XG040GMD_VERIFIED_ROOTFS=%s\n' "$(realpath "$matched_root")" >> "$GITHUB_ENV"
+          echo "Optional cloud mount packages are not preinstalled."
+
+          echo "=========================================="
+          echo "NPU                 OK"
+          echo "EN8811H 2.5G PHY    OK"
+          echo "EN8811H firmware    OK"
+          echo "PON frontend core   OK"
+          echo "EN7572 driver       OK"
+          echo "EN7572 firmware     OK"
+          echo "XPON driver         OK"
+          echo "=========================================="
+          echo "PER-DEVICE ROOTFS HARDWARE AUDIT PASSED"
+          echo "=========================================="
+
+      # ============================================================
+      # 20. Generic manifest check
+      #
+      # IMPORTANT:
+      # Only check packages appropriate for generic/rootfs manifest.
+      # Device-only drivers are verified above from per-device rootfs.
+      # ============================================================
+
+      - name: Verify firmware software manifest
+        if: ${{ !inputs.config_only }}
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          target_dir="bin/targets/airoha/an7581"
+
+          echo "========== Target output =========="
+          ls -lah "$target_dir"
+
+          mapfile -t manifests < <(
+            find "$target_dir" \
+              -maxdepth 1 \
+              -type f \
+              -name '*.manifest' \
+              -print
+          )
+
+          if [ "${#manifests[@]}" -ne 1 ]; then
+            echo "ERROR: expected exactly one generic target manifest."
+            echo "Found: ${#manifests[@]}"
+            printf '%s\n' "${manifests[@]}"
+            exit 1
+          fi
+
+          manifest="${manifests[0]}"
+
+          echo "========== Generic manifest =========="
+          echo "$manifest"
+
+          require_manifest_package()
+          {
+            local pkg="$1"
+
+            if ! grep -q "^${pkg} " "$manifest"; then
+              echo "ERROR: generic firmware manifest missing:"
+              echo "$pkg"
+              exit 1
+            fi
+
+            echo "OK: $pkg"
+          }
+
+          # --------------------------------------------------------
+          # Packages known to belong to common rootfs
+          # --------------------------------------------------------
+
+          for pkg in \
+            airoha-en7581-npu-firmware \
+            kmod-nf-conntrack-bridge \
+            kmod-nf-flow \
+            kmod-nft-offload \
+            luci-app-store \
+            kmod-wireguard \
+            wireguard-tools \
+            luci-proto-wireguard \
+            luci-app-passwall2 \
+            sing-box \
+            chinadns-ng \
+            luci-app-pon \
+            airoha-ponctl \
+            airoha-pond \
+            samba4-server
+          do
+            require_manifest_package "$pkg"
+          done
+
+          if grep -q \
+            '^luci-app-openclash ' \
+            "$manifest"; then
+
+            echo "ERROR: OpenClash unexpectedly exists."
+            exit 1
+          fi
+
+          echo "=========================================="
+          echo "GENERIC SOFTWARE MANIFEST PASSED"
+          echo "=========================================="
+
+      # ============================================================
+      # 21. Collect exactly ONE sysupgrade.itb
+      # ============================================================
+
+      - name: Collect XG-040G-MD firmware
+        if: ${{ !inputs.config_only }}
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          rm -rf release
+          mkdir -p release
+
+          target_dir="bin/targets/airoha/an7581"
+
+          mapfile -t firmware_files < <(
+            find "$target_dir" \
+              -maxdepth 1 \
+              -type f \
+              -name '*sysupgrade.itb' \
+              -print
+          )
+
+          echo "========== sysupgrade.itb candidates =========="
+          printf '%s\n' "${firmware_files[@]}"
+
+          if [ "${#firmware_files[@]}" -ne 1 ]; then
+            echo "ERROR: expected exactly one sysupgrade.itb."
+            echo "Found: ${#firmware_files[@]}"
+            exit 1
+          fi
+
+          firmware="${firmware_files[0]}"
+
+          case "$(basename "$firmware")" in
+            *nokia_xg-040g-md-ubi*squashfs-sysupgrade.itb)
+              ;;
+            *)
+              echo "ERROR: unexpected firmware filename:"
+              echo "$firmware"
+              exit 1
+              ;;
+          esac
+
+          if [ ! -s "$firmware" ]; then
+            echo "ERROR: firmware is empty."
+            exit 1
+          fi
+
+          cp -v "$firmware" release/
+
+      # ============================================================
+      # 22. Final ITB validation
+      # ============================================================
+
+      - name: Verify final firmware
+        if: ${{ !inputs.config_only }}
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          mapfile -t final_files < <(
+            find release \
+              -maxdepth 1 \
+              -type f \
+              -name '*sysupgrade.itb' \
+              -print
+          )
+
+          if [ "${#final_files[@]}" -ne 1 ]; then
+            echo "ERROR: release directory must contain exactly one ITB."
+            exit 1
+          fi
+
+          firmware="${final_files[0]}"
+
+          test -s "$firmware"
+
+          echo "========== Final firmware =========="
+          ls -lh "$firmware"
+
+          echo "========== SHA256 =========="
+          sha256sum "$firmware"
+
+          echo "========== FIT structure =========="
+
+          dumpimage_bin=""
+
+          if command -v dumpimage >/dev/null 2>&1; then
+            dumpimage_bin="$(command -v dumpimage)"
+          elif [ -x staging_dir/host/bin/dumpimage ]; then
+            dumpimage_bin="staging_dir/host/bin/dumpimage"
+          elif [ -x staging_dir/host/bin/mkimage ]; then
+            dumpimage_bin="staging_dir/host/bin/mkimage"
+          fi
+
+          if [ -n "$dumpimage_bin" ]; then
+            "$dumpimage_bin" -l "$firmware" || {
+              echo "ERROR: final ITB could not be parsed."
+              exit 1
+            }
+          else
+            echo "WARNING: dumpimage not found; skipping FIT listing."
+          fi
+
+          echo "=========================================="
+          echo "FINAL ITB VALIDATION PASSED"
+          echo "=========================================="
+
+      # ============================================================
+      # 23. Build and verify a small same-build optional APK repository
+      # ============================================================
+
+      - name: Package and verify optional cloud mount APKs
+        if: ${{ !inputs.config_only }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          workdir="$(pwd)"
+          apk="$workdir/staging_dir/host/bin/apk"
+          fakeroot="$workdir/staging_dir/host/bin/fakeroot"
+          all_packages="$workdir/staging_dir/packages/airoha"
+          target_dir="$workdir/bin/targets/airoha/an7581"
+          rootfs="${XG040GMD_VERIFIED_ROOTFS:?Missing verified device rootfs}"
+          test -x "$apk"
+          test -x "$fakeroot"
+          test -d "$all_packages"
+          test -s "$workdir/private-key.pem"
+          test -s "$workdir/public-key.pem"
+          # The optional index must be trusted by the exact firmware just built.
+          cmp "$workdir/public-key.pem" "$rootfs/etc/apk/keys/public-key.pem"
+
+          scratch="$(mktemp -d)"
+          trap 'rm -rf "$scratch"' EXIT
+          bundle="$scratch/xg040gmd-cloud-mount-apks"
+          mkdir -p "$bundle"
+          shopt -s nullglob
+          for pkg in kmod-fuse libfuse3 fuse3-utils rclone; do
+            candidates=( "$all_packages/$pkg"-[0-9]*.apk )
+            if [ "${#candidates[@]}" -ne 1 ]; then
+              echo "ERROR: expected exactly one APK for $pkg"
+              printf '%s\n' "${candidates[@]}"
+              exit 1
+            fi
+            test -s "${candidates[0]}"
+            cp -L "${candidates[0]}" "$bundle/"
+          done
+          shopt -u nullglob
+
+          # Same signing key as the firmware; never put a private key in the bundle.
+          (
+            cd "$bundle"
+            "$apk" mkndx --root "$workdir" --keys-dir "$workdir" \
+              --sign "$workdir/private-key.pem" --output packages.adb *.apk
+            test -s packages.adb
+            sha256sum *.apk packages.adb > SHA256SUMS
+          )
+
+          # Verify the standalone signed local repository against the actual
+          # per-device firmware, not the host or a generic package list.
+          # Install only into a temporary copy; the firmware stays unchanged.
+          trial="$scratch/rootfs"
+          mkdir -p "$trial"
+          cp -a "$rootfs/." "$trial/"
+          arch="$(sed -n 's/^CONFIG_TARGET_ARCH_PACKAGES="\([^"]*\)"$/\1/p' .config)"
+          test "$arch" = aarch64_cortex-a53
+          apk_trial() {
+            "$fakeroot" "$apk" --root "$trial" \
+              --keys-dir "$trial/etc/apk/keys" \
+              --arch "$arch" --no-logfile \
+              --repositories-file /dev/null --no-network \
+              --repository "file://$bundle/packages.adb" "$@"
+          }
+
+          verify_fuse_files() {
+            test -x "$trial/usr/bin/fusermount3"
+            test -x "$trial/usr/sbin/mount.fuse3"
+            test -n "$(find "$trial/lib/modules" -type f -name 'fuse.ko*' -print -quit)"
+            test -n "$(find "$trial/usr/lib" -name 'libfuse3.so*' -print -quit)"
+          }
+
+          # Independent CD2/FUSE installation must not pull in Rclone.
+          apk_trial add --no-cache --no-scripts fuse3-utils
+          verify_fuse_files
+          test ! -e "$trial/usr/bin/rclone"
+
+          # Start again from a clean device rootfs: Rclone alone must pull
+          # in FUSE automatically, without needing a remote repository.
+          rm -rf "$trial"
+          mkdir -p "$trial"
+          cp -a "$rootfs/." "$trial/"
+          apk_trial add --no-cache --no-scripts rclone
+          verify_fuse_files
+          test -x "$trial/usr/bin/rclone"
+          echo "Both signed offline installation paths passed."
+
+          for file in config.buildinfo feeds.buildinfo version.buildinfo; do
+            test -s "$target_dir/$file"
+            cp "$target_dir/$file" "$bundle/"
+          done
+          manifest=( "$target_dir"/*.manifest )
+          test "${#manifest[@]}" -eq 1
+          kernel_version="$(awk '$1 == "kernel" {print $2}' "${manifest[0]}")"
+          test -n "$kernel_version"
+          {
+            printf 'Source commit: %s\n' "$(git rev-parse HEAD)"
+            printf 'Architecture: %s\n' "$arch"
+            printf 'Firmware kernel package version: %s\n\n' "$kernel_version"
+            cat <<'EOF'
+          Optional cloud-mount packages for Nokia XG-040G-MD UBI only.
+
+          Use this archive only with the sysupgrade.itb in the SAME release.
+          FUSE and Rclone are not preinstalled. CloudDrive2 is not bundled;
+          install the official Linux aarch64 executable separately.
+
+          Upload this archive to /tmp or an external disk, then extract:
+            tar -xzf /tmp/xg040gmd-cloud-mount-apks.tar.gz -C /tmp
+
+          Install FUSE for CloudDrive2 (no Rclone):
+            apk --no-network --repositories-file /dev/null --repository file:///tmp/xg040gmd-cloud-mount-apks/packages.adb add fuse3-utils
+
+          Or install Rclone, including its FUSE dependencies:
+            apk --no-network --repositories-file /dev/null --repository file:///tmp/xg040gmd-cloud-mount-apks/packages.adb add rclone
+
+          These commands use only the signed, same-build local index.
+          Do not bypass signature checks or kernel version dependencies.
+          After installation, check /dev/fuse and fusermount3; reboot
+          if the module has not yet been loaded. Then test actual mounts.
+          EOF
+          } > "$bundle/README.txt"
+
+          tar -czf "$workdir/release/xg040gmd-cloud-mount-apks.tar.gz" \
+            -C "$scratch" xg040gmd-cloud-mount-apks
+          test -s "$workdir/release/xg040gmd-cloud-mount-apks.tar.gz"
+          sha256sum "$workdir/release/xg040gmd-cloud-mount-apks.tar.gz"
+
+      # ============================================================
+      # 24. Publish raw ITB plus optional APK bundle to GitHub Release
+      # ============================================================
+
+      - name: Publish raw ITB and optional APK bundle to GitHub Release
+        if: ${{ !inputs.config_only }}
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+
+          mapfile -t firmware_files < <(
+            find release \
+              -maxdepth 1 \
+              -type f \
+              -name '*sysupgrade.itb' \
+              -print
+          )
+
+          if [ "${#firmware_files[@]}" -ne 1 ]; then
+            echo "ERROR: expected exactly one firmware."
+            exit 1
+          fi
+
+          firmware="${firmware_files[0]}"
+          cloud_bundle="release/xg040gmd-cloud-mount-apks.tar.gz"
+          test -s "$cloud_bundle"
+          cloud_sha256="$(sha256sum "$cloud_bundle" | awk '{print $1}')"
+
+          source_sha="$(git rev-parse HEAD)"
+          short_sha="$(git rev-parse --short=8 HEAD)"
+
+          release_tag="xg040gmd-localwin-${GITHUB_RUN_NUMBER}-${GITHUB_RUN_ATTEMPT}-${short_sha}"
+
+          firmware_sha256="$(
+            sha256sum "$firmware" | awk '{print $1}'
+          )"
+
+          echo "========== Release =========="
+          echo "Tag: ${release_tag}"
+          echo "Source: ${source_sha}"
+          echo "Firmware: ${firmware}"
+          echo "SHA256: ${firmware_sha256}"
+
+          gh release create \
+            "${release_tag}" \
+            "${firmware}" \
+            "${cloud_bundle}" \
+            --repo "${GITHUB_REPOSITORY}" \
+            --target "${source_sha}" \
+            --title "Nokia XG-040G-MD ${short_sha} (Local Windows)" \
+            --notes "Nokia XG-040G-MD UBI sysupgrade firmware.
+
+          Target:
+          Nokia XG-040G-MD UBI only
+
+          LAN:
+          lan1 = EN8811H 2.5G
+          lan2 / lan3 / lan4 = integrated switch
+
+          WAN:
+          pon0
+
+          PON:
+          EN7572 + XPON
+
+          Acceleration:
+          Airoha NPU / PPE
+
+          Verified hardware files:
+          EN7581 NPU firmware
+          EN8811H PHY driver
+          EN8811H firmware
+          PON frontend core
+          EN7572 driver
+          EN7572 firmware
+          XPON driver
+
+          Default LAN IP:
+          192.168.2.1
+
+          Default hostname:
+          ImmortalWrt
+
+          Preinstalled:
+          iStore
+          WireGuard
+          PassWall2 + SingBox
+          Samba
+          LuCI PON
+
+          OpenClash:
+          Not included
+
+          Optional cloud mounts:
+          FUSE / fuse3-utils / Rclone are not preinstalled.
+          Use the signed xg040gmd-cloud-mount-apks.tar.gz from this same release.
+          CloudDrive2 Linux aarch64 is installed separately.
+          Installation commands and build information: README.txt in the archive.
+
+          Optional APK bundle SHA256:
+          ${cloud_sha256}
+
+          Source commit:
+          ${source_sha}
+
+          SHA256:
+          ${firmware_sha256}" \
+            --prerelease
+
+      # ============================================================
+      # 25. Verify Release
+      # ============================================================
+
+      - name: Verify published Release
+        if: ${{ !inputs.config_only }}
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+
+          short_sha="$(git rev-parse --short=8 HEAD)"
+
+          release_tag="xg040gmd-localwin-${GITHUB_RUN_NUMBER}-${GITHUB_RUN_ATTEMPT}-${short_sha}"
+
+          asset_count="$(
+            gh release view \
+              "${release_tag}" \
+              --repo "${GITHUB_REPOSITORY}" \
+              --json assets \
+              --jq '.assets | length'
+          )"
+
+          if [ "${asset_count}" -ne 2 ]; then
+            echo "ERROR: Release must contain exactly one ITB and one optional APK bundle."
+            echo "Found: ${asset_count}"
+            exit 1
+          fi
+
+          asset_name="$(
+            gh release view \
+              "${release_tag}" \
+              --repo "${GITHUB_REPOSITORY}" \
+              --json assets \
+              --jq '.assets[] | select(.name | endswith("sysupgrade.itb")) | .name'
+          )"
+
+          case "$asset_name" in
+            *nokia_xg-040g-md-ubi*squashfs-sysupgrade.itb)
+              ;;
+            *)
+              echo "ERROR: wrong Release asset:"
+              echo "$asset_name"
+              exit 1
+              ;;
+          esac
+
+          cloud_asset="$(
+            gh release view \
+              "${release_tag}" \
+              --repo "${GITHUB_REPOSITORY}" \
+              --json assets \
+              --jq '.assets[] | select(.name == "xg040gmd-cloud-mount-apks.tar.gz") | .name'
+          )"
+          test "$cloud_asset" = xg040gmd-cloud-mount-apks.tar.gz
+
+          echo "=========================================="
+          echo "BUILD SUCCESS"
+          echo "=========================================="
+          echo "Target:"
+          echo "Nokia XG-040G-MD UBI only"
+          echo
+          echo "Hardware audit:"
+          echo "NPU              PASSED"
+          echo "PPE              PASSED"
+          echo "PON              PASSED"
+          echo "EN7572           PASSED"
+          echo "LAN1 2.5G        PASSED"
+          echo "EN8811H          PASSED"
+          echo "LAN2/LAN3/LAN4   PASSED"
+          echo
+          echo "Firmware:"
+          echo "$asset_name"
+          echo "Optional cloud mount APK bundle: $cloud_asset"
+          echo "=========================================="
