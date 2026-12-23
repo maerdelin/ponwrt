@@ -8,6 +8,11 @@ on:
         required: false
         default: false
         type: boolean
+      source_commit:
+        description: "可选：上游 master 的完整 40 位 commit SHA；留空拉取最新。两端填同一 SHA 可锁定相同主源码。"
+        required: false
+        default: ""
+        type: string
       build_jobs:
         description: "并行编译任务数，0 = 使用全部可用 CPU 核心。"
         required: false
@@ -23,7 +28,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: xg040gmd-build
+  group: xg040gmd-local-build
   cancel-in-progress: false
 
 jobs:
@@ -205,41 +210,42 @@ jobs:
       # 2. Sync latest upstream PonWrt
       # ============================================================
 
-      - name: Sync latest upstream PonWrt
+      - name: Fetch upstream and select build source (read-only)
         shell: bash
         env:
-          GH_TOKEN: ${{ secrets.PONWRT_SYNC_TOKEN }}
+          REQUESTED_SOURCE_COMMIT: ${{ inputs.source_commit }}
         run: |
           set -euo pipefail
-
-          if [ -z "$GH_TOKEN" ]; then
-            echo "ERROR: PONWRT_SYNC_TOKEN is missing."
-            exit 1
-          fi
-
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-
           git remote remove upstream 2>/dev/null || true
           git remote add upstream https://github.com/pbs05/ponwrt.git
 
           echo "========== Fetch upstream =========="
           git fetch upstream master
 
-          echo "========== Latest upstream commit =========="
-          git log -1 --oneline upstream/master
+          latest_sha="$(git rev-parse --verify 'upstream/master^{commit}')"
+          source_sha="$latest_sha"
+          if [ -n "$REQUESTED_SOURCE_COMMIT" ]; then
+            if ! [[ "$REQUESTED_SOURCE_COMMIT" =~ ^[0-9a-f]{40}$ ]]; then
+              echo "ERROR: source_commit must be a full 40-character lowercase commit SHA."
+              exit 1
+            fi
+            source_sha="$(git rev-parse --verify "${REQUESTED_SOURCE_COMMIT}^{commit}")"
+            if ! git merge-base --is-ancestor "$source_sha" "$latest_sha"; then
+              echo "ERROR: source_commit must be reachable from upstream master."
+              exit 1
+            fi
+          fi
+          echo "Selected source commit: $source_sha"
 
+          # Build directly from the selected upstream commit, without a
+          # sync token or any write to the fork. Safe to run beside cloud CI.
           git checkout master
-          git reset --hard upstream/master
+          git reset --hard "$source_sha"
           git clean -fdx
-
-          echo "========== Sync fork master =========="
-          git -c credential.helper= \
-            -c 'credential.helper=!gh auth git-credential' \
-            push origin HEAD:master --force
 
           echo "========== Actual build source =========="
           git log -1 --oneline
+          test "$(git rev-parse HEAD)" = "$source_sha"
 
       # ============================================================
       # 3-5. Local persistent caches (no GitHub cache upload or host cleanup)

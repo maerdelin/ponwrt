@@ -8,11 +8,18 @@ on:
         required: false
         default: false
         type: boolean
+      source_commit:
+        description: "可选：上游 master 的完整 40 位 commit SHA；留空拉取最新。两端填同一 SHA 可锁定相同主源码。"
+        required: false
+        default: ""
+        type: string
 
 permissions:
   contents: write
 
 concurrency:
+  # Keep the existing cloud group so pre-update runs cannot race a new cloud sync.
+  # The local workflow uses xg040gmd-local-build and never pushes master.
   group: xg040gmd-build
   cancel-in-progress: false
 
@@ -38,10 +45,11 @@ jobs:
       # 2. Sync latest upstream PonWrt
       # ============================================================
 
-      - name: Sync latest upstream PonWrt
+      - name: Sync upstream master and select build source
         shell: bash
         env:
           GH_TOKEN: ${{ secrets.PONWRT_SYNC_TOKEN }}
+          REQUESTED_SOURCE_COMMIT: ${{ inputs.source_commit }}
         run: |
           set -euo pipefail
 
@@ -52,6 +60,7 @@ jobs:
 
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          expected_master="$(git rev-parse --verify refs/remotes/origin/master)"
 
           git remote remove upstream 2>/dev/null || true
           git remote add upstream https://github.com/pbs05/ponwrt.git
@@ -59,20 +68,38 @@ jobs:
           echo "========== Fetch upstream =========="
           git fetch upstream master
 
-          echo "========== Latest upstream commit =========="
-          git log -1 --oneline upstream/master
+          latest_sha="$(git rev-parse --verify 'upstream/master^{commit}')"
+          source_sha="$latest_sha"
+          if [ -n "$REQUESTED_SOURCE_COMMIT" ]; then
+            if ! [[ "$REQUESTED_SOURCE_COMMIT" =~ ^[0-9a-f]{40}$ ]]; then
+              echo "ERROR: source_commit must be a full 40-character lowercase commit SHA."
+              exit 1
+            fi
+            source_sha="$(git rev-parse --verify "${REQUESTED_SOURCE_COMMIT}^{commit}")"
+            if ! git merge-base --is-ancestor "$source_sha" "$latest_sha"; then
+              echo "ERROR: source_commit must be reachable from upstream master."
+              exit 1
+            fi
+          fi
+          echo "Selected source commit: $source_sha"
 
+          # Only the cloud build syncs the fork. The local build never
+          # pushes master. Even for a pinned older build, sync master to
+          # the latest upstream commit rather than rolling it backwards.
           git checkout master
-          git reset --hard upstream/master
+          git reset --hard "$latest_sha"
           git clean -fdx
 
           echo "========== Sync fork master =========="
           git -c credential.helper= \
             -c 'credential.helper=!gh auth git-credential' \
-            push origin HEAD:master --force
+            push --force-with-lease="refs/heads/master:$expected_master" origin HEAD:refs/heads/master
 
+          git reset --hard "$source_sha"
+          git clean -fdx
           echo "========== Actual build source =========="
           git log -1 --oneline
+          test "$(git rev-parse HEAD)" = "$source_sha"
 
       # ============================================================
       # 3. Free runner space
@@ -171,8 +198,9 @@ jobs:
         run: |
           mkdir -p dl
 
-      - name: Cache downloads
-        uses: actions/cache@v4
+      # Reuse existing cache if available, but never save a new cloud cache.
+      - name: Restore download cache (no upload)
+        uses: actions/cache/restore@v4
         with:
           path: dl
           key: ponwrt-xg040gmd-${{ hashFiles('feeds.conf.default', 'configs/an7581.config', 'configs/release.config') }}
@@ -1150,14 +1178,16 @@ jobs:
       # 16. Config-only mode
       # ============================================================
 
-      - name: Upload build config
+      - name: Report verified build config (no artifact upload)
         if: ${{ inputs.config_only }}
-        uses: actions/upload-artifact@v4
-        with:
-          name: xg040gmd-build-config
-          path: .config
-          include-hidden-files: true
-          retention-days: 7
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -s .config
+          echo "CONFIG CHECK PASSED"
+          echo "Source commit: $(git rev-parse HEAD)"
+          sha256sum .config
+          echo "No config artifact uploaded. Use local CI to retain the full config."
 
       # ============================================================
       # 17. Download
