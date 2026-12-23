@@ -20,7 +20,7 @@ on:
         type: number
 
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
   group: xg040gmd-build
@@ -81,6 +81,19 @@ jobs:
           printf 'PONWRT_BUILD_JOBS=%s\n' "$jobs" >> "$GITHUB_ENV"
           printf 'PONWRT_CACHE_ROOT=%s\n' "$cache_root" >> "$GITHUB_ENV"
           printf 'PONWRT_CCACHE_GB=%s\n' "$REQUESTED_CCACHE_GB" >> "$GITHUB_ENV"
+
+          # Keep verified output outside the checkout: git clean -fdx must
+          # never remove previous builds. No upload to GitHub is needed.
+          output_root="$HOME/ponwrt-firmware"
+          test ! -L "$output_root"
+          mkdir -p -- "$output_root"
+          test -w "$output_root"
+          case "$(findmnt -n -o FSTYPE -T "$output_root")" in
+            ext4|xfs|btrfs) ;;
+            *) echo "ERROR: local firmware directory must be on Linux-native storage."; exit 1 ;;
+          esac
+          printf 'PONWRT_OUTPUT_ROOT=%s\n' "$output_root" >> "$GITHUB_ENV"
+          echo "Local firmware output: $output_root"
 
           echo "Available CPUs: $cores; parallel build jobs: $jobs"
           free -h
@@ -1239,14 +1252,24 @@ jobs:
       # 16. Config-only mode
       # ============================================================
 
-      - name: Upload build config
+      - name: Save verified build config locally
         if: ${{ inputs.config_only }}
-        uses: actions/upload-artifact@v4
-        with:
-          name: xg040gmd-build-config
-          path: .config
-          include-hidden-files: true
-          retention-days: 7
+        shell: bash
+        run: |
+          set -euo pipefail
+          output_root="${PONWRT_OUTPUT_ROOT:?Missing local output path}"
+          short_sha="$(git rev-parse --short=8 HEAD)"
+          dest="$output_root/config-${GITHUB_RUN_NUMBER}-${GITHUB_RUN_ATTEMPT}-${short_sha}"
+          test ! -e "$dest"
+          test ! -L "$dest"
+          test -s .config
+          tmp="$(mktemp -d "$output_root/.config-${GITHUB_RUN_ID}.XXXXXX")"
+          trap 'rm -rf -- "$tmp"' EXIT
+          cp -- .config "$tmp/build.config"
+          cmp -- .config "$tmp/build.config"
+          mv -T -- "$tmp" "$dest"
+          echo "CONFIG CHECK PASSED: $dest/build.config"
+          echo "No config artifact uploaded."
 
       # ============================================================
       # 17. Download
@@ -1852,7 +1875,7 @@ jobs:
             cat <<'EOF'
           Optional cloud-mount packages for Nokia XG-040G-MD UBI only.
 
-          Use this archive only with the sysupgrade.itb in the SAME release.
+          Use this archive only with the sysupgrade.itb in the SAME local build directory.
           FUSE and Rclone are not preinstalled. CloudDrive2 is not bundled;
           install the official Linux aarch64 executable separately.
 
@@ -1878,189 +1901,69 @@ jobs:
           sha256sum "$workdir/release/xg040gmd-cloud-mount-apks.tar.gz"
 
       # ============================================================
-      # 24. Publish raw ITB plus optional APK bundle to GitHub Release
+      # 24. Archive verified outputs on this runner only
       # ============================================================
 
-      - name: Publish raw ITB and optional APK bundle to GitHub Release
+      - name: Save and verify firmware locally (no uploads)
         if: ${{ !inputs.config_only }}
         shell: bash
-        env:
-          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
 
+          output_root="${PONWRT_OUTPUT_ROOT:?Missing local output path}"
           mapfile -t firmware_files < <(
-            find release \
-              -maxdepth 1 \
-              -type f \
-              -name '*sysupgrade.itb' \
-              -print
+            find release -maxdepth 1 -type f -name '*sysupgrade.itb' -print
           )
-
           if [ "${#firmware_files[@]}" -ne 1 ]; then
             echo "ERROR: expected exactly one firmware."
             exit 1
           fi
-
           firmware="${firmware_files[0]}"
+          asset_name="$(basename "$firmware")"
+          case "$asset_name" in
+            *nokia_xg-040g-md-ubi*squashfs-sysupgrade.itb) ;;
+            *) echo "ERROR: unexpected firmware: $asset_name"; exit 1 ;;
+          esac
           cloud_bundle="release/xg040gmd-cloud-mount-apks.tar.gz"
+          test -s "$firmware"
           test -s "$cloud_bundle"
-          cloud_sha256="$(sha256sum "$cloud_bundle" | awk '{print $1}')"
+          test -s .config
 
           source_sha="$(git rev-parse HEAD)"
           short_sha="$(git rev-parse --short=8 HEAD)"
+          dest="$output_root/xg040gmd-localwin-${GITHUB_RUN_NUMBER}-${GITHUB_RUN_ATTEMPT}-${short_sha}"
+          test ! -e "$dest"
+          test ! -L "$dest"
 
-          release_tag="xg040gmd-localwin-${GITHUB_RUN_NUMBER}-${GITHUB_RUN_ATTEMPT}-${short_sha}"
-
-          firmware_sha256="$(
-            sha256sum "$firmware" | awk '{print $1}'
-          )"
-
-          echo "========== Release =========="
-          echo "Tag: ${release_tag}"
-          echo "Source: ${source_sha}"
-          echo "Firmware: ${firmware}"
-          echo "SHA256: ${firmware_sha256}"
-
-          gh release create \
-            "${release_tag}" \
-            "${firmware}" \
-            "${cloud_bundle}" \
-            --repo "${GITHUB_REPOSITORY}" \
-            --target "${source_sha}" \
-            --title "Nokia XG-040G-MD ${short_sha} (Local Windows)" \
-            --notes "Nokia XG-040G-MD UBI sysupgrade firmware.
-
-          Target:
-          Nokia XG-040G-MD UBI only
-
-          LAN:
-          lan1 = EN8811H 2.5G
-          lan2 / lan3 / lan4 = integrated switch
-
-          WAN:
-          pon0
-
-          PON:
-          EN7572 + XPON
-
-          Acceleration:
-          Airoha NPU / PPE
-
-          Verified hardware files:
-          EN7581 NPU firmware
-          EN8811H PHY driver
-          EN8811H firmware
-          PON frontend core
-          EN7572 driver
-          EN7572 firmware
-          XPON driver
-
-          Default LAN IP:
-          192.168.2.1
-
-          Default hostname:
-          ImmortalWrt
-
-          Preinstalled:
-          iStore
-          WireGuard
-          PassWall2 + SingBox
-          Samba
-          LuCI PON
-
-          OpenClash:
-          Not included
-
-          Optional cloud mounts:
-          FUSE / fuse3-utils / Rclone are not preinstalled.
-          Use the signed xg040gmd-cloud-mount-apks.tar.gz from this same release.
-          CloudDrive2 Linux aarch64 is installed separately.
-          Installation commands and build information: README.txt in the archive.
-
-          Optional APK bundle SHA256:
-          ${cloud_sha256}
-
-          Source commit:
-          ${source_sha}
-
-          SHA256:
-          ${firmware_sha256}" \
-            --prerelease
-
-      # ============================================================
-      # 25. Verify Release
-      # ============================================================
-
-      - name: Verify published Release
-        if: ${{ !inputs.config_only }}
-        shell: bash
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-
-          short_sha="$(git rev-parse --short=8 HEAD)"
-
-          release_tag="xg040gmd-localwin-${GITHUB_RUN_NUMBER}-${GITHUB_RUN_ATTEMPT}-${short_sha}"
-
-          asset_count="$(
-            gh release view \
-              "${release_tag}" \
-              --repo "${GITHUB_REPOSITORY}" \
-              --json assets \
-              --jq '.assets | length'
-          )"
-
-          if [ "${asset_count}" -ne 2 ]; then
-            echo "ERROR: Release must contain exactly one ITB and one optional APK bundle."
-            echo "Found: ${asset_count}"
-            exit 1
-          fi
-
-          asset_name="$(
-            gh release view \
-              "${release_tag}" \
-              --repo "${GITHUB_REPOSITORY}" \
-              --json assets \
-              --jq '.assets[] | select(.name | endswith("sysupgrade.itb")) | .name'
-          )"
-
-          case "$asset_name" in
-            *nokia_xg-040g-md-ubi*squashfs-sysupgrade.itb)
-              ;;
-            *)
-              echo "ERROR: wrong Release asset:"
-              echo "$asset_name"
-              exit 1
-              ;;
-          esac
-
-          cloud_asset="$(
-            gh release view \
-              "${release_tag}" \
-              --repo "${GITHUB_REPOSITORY}" \
-              --json assets \
-              --jq '.assets[] | select(.name == "xg040gmd-cloud-mount-apks.tar.gz") | .name'
-          )"
-          test "$cloud_asset" = xg040gmd-cloud-mount-apks.tar.gz
+          # Stage next to the destination; only expose the final directory
+          # once all copies and their checksums have been verified.
+          tmp="$(mktemp -d "$output_root/.firmware-${GITHUB_RUN_ID}.XXXXXX")"
+          trap 'rm -rf -- "$tmp"' EXIT
+          cp -- "$firmware" "$cloud_bundle" "$tmp/"
+          cp -- .config "$tmp/build.config"
+          cmp -- "$firmware" "$tmp/$asset_name"
+          cmp -- "$cloud_bundle" "$tmp/xg040gmd-cloud-mount-apks.tar.gz"
+          cmp -- .config "$tmp/build.config"
+          {
+            printf 'Device: Nokia XG-040G-MD UBI only\n'
+            printf 'Source commit: %s\n' "$source_sha"
+            printf 'Workflow run: %s (attempt %s)\n' "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT"
+            printf 'Built (UTC): %s\n' "$(date -u +'%Y-%m-%dT%H:%M:%SZ')"
+            printf 'Default LAN: 192.168.2.1\n'
+            printf 'Optional FUSE/Rclone APKs match this exact firmware; not preinstalled.\n'
+            printf 'CloudDrive2 must be installed separately.\n'
+          } > "$tmp/BUILD-INFO.txt"
+          (
+            cd "$tmp"
+            sha256sum -- "$asset_name" xg040gmd-cloud-mount-apks.tar.gz build.config BUILD-INFO.txt > SHA256SUMS
+            sha256sum -c SHA256SUMS
+          )
+          mv -T -- "$tmp" "$dest"
 
           echo "=========================================="
           echo "BUILD SUCCESS"
-          echo "=========================================="
-          echo "Target:"
-          echo "Nokia XG-040G-MD UBI only"
-          echo
-          echo "Hardware audit:"
-          echo "NPU              PASSED"
-          echo "PPE              PASSED"
-          echo "PON              PASSED"
-          echo "EN7572           PASSED"
-          echo "LAN1 2.5G        PASSED"
-          echo "EN8811H          PASSED"
-          echo "LAN2/LAN3/LAN4   PASSED"
-          echo
-          echo "Firmware:"
-          echo "$asset_name"
-          echo "Optional cloud mount APK bundle: $cloud_asset"
+          echo "Verified hardware and optional offline APKs."
+          echo "Local output directory: $dest"
+          ls -lh "$dest"
+          echo "No firmware, APK bundle or config uploaded to GitHub."
           echo "=========================================="
