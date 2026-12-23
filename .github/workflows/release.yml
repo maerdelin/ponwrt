@@ -717,9 +717,9 @@ jobs:
           # OPTIONAL CLOUD MOUNTS: build APKs, do not preinstall
           # ========================================================
 
-          CONFIG_PACKAGE_kmod-fuse=m
-          CONFIG_PACKAGE_libfuse3=m
-          CONFIG_PACKAGE_fuse3-utils=m
+          CONFIG_PACKAGE_kmod-fuse=y
+          CONFIG_PACKAGE_libfuse3=y
+          CONFIG_PACKAGE_fuse3-utils=y
           CONFIG_PACKAGE_rclone=m
 
           EOF
@@ -1162,12 +1162,16 @@ jobs:
             "set system.@system[-1].hostname='ImmortalWrt'" \
             package/base-files/files/bin/config_generate
 
-          echo "========== Optional cloud mount APKs (not in firmware) =========="
+          echo "========== Built-in FUSE and optional Rclone APK =========="
           grep -Fx 'CONFIG_USE_APK=y' .config
           grep -Fx 'CONFIG_SIGNED_PACKAGES=y' .config
           grep -Fx 'CONFIG_SIGN_EACH_PACKAGE=y' .config
           for pkg in kmod-fuse libfuse3 fuse3-utils rclone; do
-            grep -Fx "CONFIG_PACKAGE_${pkg}=m" .config
+            if [ "$pkg" = rclone ]; then
+              grep -Fx "CONFIG_PACKAGE_${pkg}=m" .config
+            else
+              grep -Fx "CONFIG_PACKAGE_${pkg}=y" .config
+            fi
           done
 
           echo "=========================================="
@@ -1469,17 +1473,19 @@ jobs:
 
           print_required_hardware "$matched_root"
 
-          # Optional cloud mount packages must not be in the actual device rootfs.
-          for path in usr/bin/fusermount3 usr/sbin/mount.fuse3 usr/bin/rclone; do
+          # FUSE must be built in; Rclone must remain optional.
+          test -x "$matched_root/usr/bin/fusermount3"
+          test -x "$matched_root/usr/sbin/mount.fuse3"
+          for path in usr/bin/rclone; do
             test ! -e "$matched_root/$path" || {
               echo "ERROR: unexpectedly preinstalled: $path"
               exit 1
             }
           done
-          test -z "$(find "$matched_root/lib/modules" -type f -name 'fuse.ko*' -print -quit)"
-          test -z "$(find "$matched_root/usr/lib" -name 'libfuse3.so*' -print -quit)"
+          test -n "$(find "$matched_root/lib/modules" -type f -name 'fuse.ko*' -print -quit)"
+          test -n "$(find "$matched_root/usr/lib" -name 'libfuse3.so*' -print -quit)"
           printf 'XG040GMD_VERIFIED_ROOTFS=%s\n' "$(realpath "$matched_root")" >> "$GITHUB_ENV"
-          echo "Optional cloud mount packages are not preinstalled."
+          echo "FUSE is preinstalled; Rclone is not."
 
           echo "=========================================="
           echo "NPU                 OK"
@@ -1763,7 +1769,6 @@ jobs:
           }
 
           # Independent CD2/FUSE installation must not pull in Rclone.
-          apk_trial add --no-cache --no-scripts fuse3-utils
           verify_fuse_files
           test ! -e "$trial/usr/bin/rclone"
 
@@ -1775,7 +1780,7 @@ jobs:
           apk_trial add --no-cache --no-scripts rclone
           verify_fuse_files
           test -x "$trial/usr/bin/rclone"
-          echo "Both signed offline installation paths passed."
+          echo "Built-in FUSE and signed offline Rclone installation checks passed."
 
           for file in config.buildinfo feeds.buildinfo version.buildinfo; do
             test -s "$target_dir/$file"
@@ -1793,14 +1798,13 @@ jobs:
           Optional cloud-mount packages for Nokia XG-040G-MD UBI only.
 
           Use this archive only with the sysupgrade.itb in the SAME release.
-          FUSE and Rclone are not preinstalled. CloudDrive2 is not bundled;
+          FUSE is preinstalled; Rclone is not. CloudDrive2 is not bundled;
           install the official Linux aarch64 executable separately.
 
           Upload this archive to /tmp or an external disk, then extract:
             tar -xzf /tmp/xg040gmd-cloud-mount-apks.tar.gz -C /tmp
 
-          Install FUSE for CloudDrive2 (no Rclone):
-            apk --no-network --repositories-file /dev/null --repository file:///tmp/xg040gmd-cloud-mount-apks/packages.adb add fuse3-utils
+          FUSE is already installed for CloudDrive2; no additional FUSE installation is needed.
 
           Or install Rclone, including its FUSE dependencies:
             apk --no-network --repositories-file /dev/null --repository file:///tmp/xg040gmd-cloud-mount-apks/packages.adb add rclone
@@ -1913,7 +1917,7 @@ jobs:
           Not included
 
           Optional cloud mounts:
-          FUSE / fuse3-utils / Rclone are not preinstalled.
+          FUSE is preinstalled; Rclone is not.
           Use the signed xg040gmd-cloud-mount-apks.tar.gz from this same release.
           CloudDrive2 Linux aarch64 is installed separately.
           Installation commands and build information: README.txt in the archive.
