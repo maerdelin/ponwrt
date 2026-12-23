@@ -249,6 +249,10 @@ jobs:
           test -f package/feeds/passwall_packages/tcping/Makefile
           test -f package/feeds/passwall_packages/v2ray-geodata/Makefile
 
+          echo "========== Optional cloud mount package sources =========="
+          test -f package/feeds/packages/fuse3/Makefile
+          test -f package/feeds/packages/rclone/Makefile
+
           echo "Third-party sources OK."
 
       # ============================================================
@@ -680,6 +684,15 @@ jobs:
           CONFIG_PACKAGE_samba4-server=y
           CONFIG_PACKAGE_luci-app-samba4=y
           CONFIG_PACKAGE_luci-i18n-samba4-zh-cn=y
+
+          # ========================================================
+          # OPTIONAL CLOUD MOUNTS: build APKs, do not preinstall
+          # ========================================================
+
+          CONFIG_PACKAGE_kmod-fuse=m
+          CONFIG_PACKAGE_libfuse3=m
+          CONFIG_PACKAGE_fuse3-utils=m
+          CONFIG_PACKAGE_rclone=m
 
           EOF
 
@@ -1121,6 +1134,14 @@ jobs:
             "set system.@system[-1].hostname='ImmortalWrt'" \
             package/base-files/files/bin/config_generate
 
+          echo "========== Optional cloud mount APKs (not in firmware) =========="
+          grep -Fx 'CONFIG_USE_APK=y' .config
+          grep -Fx 'CONFIG_SIGNED_PACKAGES=y' .config
+          grep -Fx 'CONFIG_SIGN_EACH_PACKAGE=y' .config
+          for pkg in kmod-fuse libfuse3 fuse3-utils rclone; do
+            grep -Fx "CONFIG_PACKAGE_${pkg}=m" .config
+          done
+
           echo "=========================================="
           echo "ALL PRE-BUILD CHECKS PASSED"
           echo "=========================================="
@@ -1418,6 +1439,18 @@ jobs:
 
           print_required_hardware "$matched_root"
 
+          # Optional cloud mount packages must not be in the actual device rootfs.
+          for path in usr/bin/fusermount3 usr/sbin/mount.fuse3 usr/bin/rclone; do
+            test ! -e "$matched_root/$path" || {
+              echo "ERROR: unexpectedly preinstalled: $path"
+              exit 1
+            }
+          done
+          test -z "$(find "$matched_root/lib/modules" -type f -name 'fuse.ko*' -print -quit)"
+          test -z "$(find "$matched_root/usr/lib" -name 'libfuse3.so*' -print -quit)"
+          printf 'XG040GMD_VERIFIED_ROOTFS=%s\n' "$(realpath "$matched_root")" >> "$GITHUB_ENV"
+          echo "Optional cloud mount packages are not preinstalled."
+
           echo "=========================================="
           echo "NPU                 OK"
           echo "EN8811H 2.5G PHY    OK"
@@ -1628,10 +1661,137 @@ jobs:
           echo "=========================================="
 
       # ============================================================
-      # 23. Publish raw ITB to GitHub Release
+      # 23. Build and verify a small same-build optional APK repository
       # ============================================================
 
-      - name: Publish raw ITB to GitHub Release
+      - name: Package and verify optional cloud mount APKs
+        if: ${{ !inputs.config_only }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          workdir="$(pwd)"
+          apk="$workdir/staging_dir/host/bin/apk"
+          fakeroot="$workdir/staging_dir/host/bin/fakeroot"
+          all_packages="$workdir/staging_dir/packages/airoha"
+          target_dir="$workdir/bin/targets/airoha/an7581"
+          rootfs="${XG040GMD_VERIFIED_ROOTFS:?Missing verified device rootfs}"
+          test -x "$apk"
+          test -x "$fakeroot"
+          test -d "$all_packages"
+          test -s "$workdir/private-key.pem"
+          test -s "$workdir/public-key.pem"
+          # The optional index must be trusted by the exact firmware just built.
+          cmp "$workdir/public-key.pem" "$rootfs/etc/apk/keys/public-key.pem"
+
+          scratch="$(mktemp -d)"
+          trap 'rm -rf "$scratch"' EXIT
+          bundle="$scratch/xg040gmd-cloud-mount-apks"
+          mkdir -p "$bundle"
+          shopt -s nullglob
+          for pkg in kmod-fuse libfuse3 fuse3-utils rclone; do
+            candidates=( "$all_packages/$pkg"-[0-9]*.apk )
+            if [ "${#candidates[@]}" -ne 1 ]; then
+              echo "ERROR: expected exactly one APK for $pkg"
+              printf '%s\n' "${candidates[@]}"
+              exit 1
+            fi
+            test -s "${candidates[0]}"
+            cp -L "${candidates[0]}" "$bundle/"
+          done
+          shopt -u nullglob
+
+          # Same signing key as the firmware; never put a private key in the bundle.
+          (
+            cd "$bundle"
+            "$apk" mkndx --root "$workdir" --keys-dir "$workdir" \
+              --sign "$workdir/private-key.pem" --output packages.adb *.apk
+            test -s packages.adb
+            sha256sum *.apk packages.adb > SHA256SUMS
+          )
+
+          # Verify the standalone signed local repository against the actual
+          # per-device firmware, not the host or a generic package list.
+          # Install only into a temporary copy; the firmware stays unchanged.
+          trial="$scratch/rootfs"
+          mkdir -p "$trial"
+          cp -a "$rootfs/." "$trial/"
+          arch="$(sed -n 's/^CONFIG_TARGET_ARCH_PACKAGES="\([^"]*\)"$/\1/p' .config)"
+          test "$arch" = aarch64_cortex-a53
+          apk_trial() {
+            "$fakeroot" "$apk" --root "$trial" \
+              --keys-dir "$trial/etc/apk/keys" \
+              --arch "$arch" --no-logfile \
+              --repositories-file /dev/null --no-network \
+              --repository "file://$bundle/packages.adb" "$@"
+          }
+
+          verify_fuse_files() {
+            test -x "$trial/usr/bin/fusermount3"
+            test -x "$trial/usr/sbin/mount.fuse3"
+            test -n "$(find "$trial/lib/modules" -type f -name 'fuse.ko*' -print -quit)"
+            test -n "$(find "$trial/usr/lib" -name 'libfuse3.so*' -print -quit)"
+          }
+
+          # Independent CD2/FUSE installation must not pull in Rclone.
+          apk_trial add --no-cache --no-scripts fuse3-utils
+          verify_fuse_files
+          test ! -e "$trial/usr/bin/rclone"
+
+          # Start again from a clean device rootfs: Rclone alone must pull
+          # in FUSE automatically, without needing a remote repository.
+          rm -rf "$trial"
+          mkdir -p "$trial"
+          cp -a "$rootfs/." "$trial/"
+          apk_trial add --no-cache --no-scripts rclone
+          verify_fuse_files
+          test -x "$trial/usr/bin/rclone"
+          echo "Both signed offline installation paths passed."
+
+          for file in config.buildinfo feeds.buildinfo version.buildinfo; do
+            test -s "$target_dir/$file"
+            cp "$target_dir/$file" "$bundle/"
+          done
+          manifest=( "$target_dir"/*.manifest )
+          test "${#manifest[@]}" -eq 1
+          kernel_version="$(awk '$1 == "kernel" {print $2}' "${manifest[0]}")"
+          test -n "$kernel_version"
+          {
+            printf 'Source commit: %s\n' "$(git rev-parse HEAD)"
+            printf 'Architecture: %s\n' "$arch"
+            printf 'Firmware kernel package version: %s\n\n' "$kernel_version"
+            cat <<'EOF'
+          Optional cloud-mount packages for Nokia XG-040G-MD UBI only.
+
+          Use this archive only with the sysupgrade.itb in the SAME release.
+          FUSE and Rclone are not preinstalled. CloudDrive2 is not bundled;
+          install the official Linux aarch64 executable separately.
+
+          Upload this archive to /tmp or an external disk, then extract:
+            tar -xzf /tmp/xg040gmd-cloud-mount-apks.tar.gz -C /tmp
+
+          Install FUSE for CloudDrive2 (no Rclone):
+            apk --no-network --repositories-file /dev/null --repository file:///tmp/xg040gmd-cloud-mount-apks/packages.adb add fuse3-utils
+
+          Or install Rclone, including its FUSE dependencies:
+            apk --no-network --repositories-file /dev/null --repository file:///tmp/xg040gmd-cloud-mount-apks/packages.adb add rclone
+
+          These commands use only the signed, same-build local index.
+          Do not bypass signature checks or kernel version dependencies.
+          After installation, check /dev/fuse and fusermount3; reboot
+          if the module has not yet been loaded. Then test actual mounts.
+          EOF
+          } > "$bundle/README.txt"
+
+          tar -czf "$workdir/release/xg040gmd-cloud-mount-apks.tar.gz" \
+            -C "$scratch" xg040gmd-cloud-mount-apks
+          test -s "$workdir/release/xg040gmd-cloud-mount-apks.tar.gz"
+          sha256sum "$workdir/release/xg040gmd-cloud-mount-apks.tar.gz"
+
+      # ============================================================
+      # 24. Publish raw ITB plus optional APK bundle to GitHub Release
+      # ============================================================
+
+      - name: Publish raw ITB and optional APK bundle to GitHub Release
         if: ${{ !inputs.config_only }}
         shell: bash
         env:
@@ -1653,6 +1813,9 @@ jobs:
           fi
 
           firmware="${firmware_files[0]}"
+          cloud_bundle="release/xg040gmd-cloud-mount-apks.tar.gz"
+          test -s "$cloud_bundle"
+          cloud_sha256="$(sha256sum "$cloud_bundle" | awk '{print $1}')"
 
           source_sha="$(git rev-parse HEAD)"
           short_sha="$(git rev-parse --short=8 HEAD)"
@@ -1672,6 +1835,7 @@ jobs:
           gh release create \
             "${release_tag}" \
             "${firmware}" \
+            "${cloud_bundle}" \
             --repo "${GITHUB_REPOSITORY}" \
             --target "${source_sha}" \
             --title "Nokia XG-040G-MD ${short_sha}" \
@@ -1718,6 +1882,15 @@ jobs:
           OpenClash:
           Not included
 
+          Optional cloud mounts:
+          FUSE / fuse3-utils / Rclone are not preinstalled.
+          Use the signed xg040gmd-cloud-mount-apks.tar.gz from this same release.
+          CloudDrive2 Linux aarch64 is installed separately.
+          Installation commands and build information: README.txt in the archive.
+
+          Optional APK bundle SHA256:
+          ${cloud_sha256}
+
           Source commit:
           ${source_sha}
 
@@ -1726,7 +1899,7 @@ jobs:
             --prerelease
 
       # ============================================================
-      # 24. Verify Release
+      # 25. Verify Release
       # ============================================================
 
       - name: Verify published Release
@@ -1749,8 +1922,8 @@ jobs:
               --jq '.assets | length'
           )"
 
-          if [ "${asset_count}" -ne 1 ]; then
-            echo "ERROR: Release must contain exactly one uploaded asset."
+          if [ "${asset_count}" -ne 2 ]; then
+            echo "ERROR: Release must contain exactly one ITB and one optional APK bundle."
             echo "Found: ${asset_count}"
             exit 1
           fi
@@ -1760,7 +1933,7 @@ jobs:
               "${release_tag}" \
               --repo "${GITHUB_REPOSITORY}" \
               --json assets \
-              --jq '.assets[0].name'
+              --jq '.assets[] | select(.name | endswith("sysupgrade.itb")) | .name'
           )"
 
           case "$asset_name" in
@@ -1772,6 +1945,15 @@ jobs:
               exit 1
               ;;
           esac
+
+          cloud_asset="$(
+            gh release view \
+              "${release_tag}" \
+              --repo "${GITHUB_REPOSITORY}" \
+              --json assets \
+              --jq '.assets[] | select(.name == "xg040gmd-cloud-mount-apks.tar.gz") | .name'
+          )"
+          test "$cloud_asset" = xg040gmd-cloud-mount-apks.tar.gz
 
           echo "=========================================="
           echo "BUILD SUCCESS"
@@ -1790,4 +1972,5 @@ jobs:
           echo
           echo "Firmware:"
           echo "$asset_name"
+          echo "Optional cloud mount APK bundle: $cloud_asset"
           echo "=========================================="
