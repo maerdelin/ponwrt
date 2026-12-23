@@ -1297,7 +1297,18 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          make -j"$PONWRT_BUILD_JOBS" GO_BUILD_CACHE_DIR="$PONWRT_CACHE_ROOT/go-build"
+          # Build mklibs and its prerequisites separately before the full
+          # parallel build. On the first local run the parallel world build
+          # failed here, but a targeted serial retry succeeded.
+          # Preserve the tree and capture details instead of blindly restarting.
+          build_args=(BUILD_LOG=1 GO_BUILD_CACHE_DIR="$PONWRT_CACHE_ROOT/go-build")
+          if ! make -j"$PONWRT_BUILD_JOBS" "${build_args[@]}" V=s tools/mklibs/compile; then
+            echo "::warning::Parallel mklibs preparation failed; retrying the same target serially with verbose output."
+            make -j1 "${build_args[@]}" V=s tools/mklibs/compile
+          fi
+          test -x staging_dir/host/bin/mklibs-readelf
+          test -f staging_dir/host/stamp/.mklibs_installed
+          make -j"$PONWRT_BUILD_JOBS" "${build_args[@]}"
           CCACHE_DIR="$PONWRT_CACHE_ROOT/ccache" ccache --show-stats
 
       # ============================================================
