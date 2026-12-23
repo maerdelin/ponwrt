@@ -18,9 +18,9 @@ permissions:
   contents: write
 
 concurrency:
-  # Keep the existing cloud group so pre-update runs cannot race a new cloud sync.
-  # The local workflow uses xg040gmd-local-build and never pushes master.
-  group: xg040gmd-build
+  # Serialize cloud builds only; the current local workflow is read-only
+  # and has its own xg040gmd-local-build concurrency group.
+  group: xg040gmd-cloud-build
   cancel-in-progress: false
 
 jobs:
