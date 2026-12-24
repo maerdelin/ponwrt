@@ -1,0 +1,116 @@
+diff --git a/net/rclone-webui-react/Makefile b/net/rclone-webui-react/Makefile
+index e735e47..9c84266 100644
+--- a/net/rclone-webui-react/Makefile
++++ b/net/rclone-webui-react/Makefile
+@@ -7,7 +7,7 @@ include $(TOPDIR)/rules.mk
+ 
+ PKG_NAME:=rclone-webui-react
+ PKG_VERSION:=2.0.5
+-PKG_RELEASE:=1
++PKG_RELEASE:=2
+ 
+ PKG_SOURCE:=$(PKG_NAME)-$(PKG_VERSION).zip
+ PKG_SOURCE_URL:=https://github.com/rclone/rclone-webui-react/releases/download/v$(PKG_VERSION)/currentbuild.zip?
+@@ -36,6 +36,11 @@ define Package/rclone-webui-react/description
+   A full fledged UI for the rclone cloud sync tool.
+ endef
+ 
++define Build/Prepare
++	$(call Build/Prepare/Default)
++	perl $(CURDIR)/files/fix-mount-dialog.pl $(PKG_BUILD_DIR)/build
++endef
++
+ define Build/Compile
+ endef
+ 
+diff --git a/net/rclone-webui-react/files/fix-mount-dialog.pl b/net/rclone-webui-react/files/fix-mount-dialog.pl
+new file mode 100644
+index 0000000..ffbba37
+--- /dev/null
++++ b/net/rclone-webui-react/files/fix-mount-dialog.pl
+@@ -0,0 +1,85 @@
++#!/usr/bin/env perl
++# Fix the mount dialog of the prebuilt rclone-webui-react 2.0.5 bundle.
++#
++# 1. addMount() appended ":" whenever fs did not end with ":", which turned
++#    "remote:sub/dir" into "remote:sub/dir:". Append ":" only when the value
++#    contains no ":" at all ("remote" -> "remote:").
++# 2. rclone mount never creates the mountpoint. Create it first through the
++#    RC API (operations/mkdir on the local root), then mount. A mkdir error is
++#    ignored so that the mount call reports the real problem.
++#
++# The bundle is minified, so match the complete original function and
++# require exactly one occurrence in exactly one chunk. Anything else fails.
++use strict;
++use warnings;
++
++my $root = shift @ARGV or die "usage: $0 <rclone-webui-react build dir>\n";
++my $jsdir = "$root/static/js";
++-d $jsdir or die "ERROR: $jsdir not found\n";
++
++my $old = 'addMount:(e,t,a,n,r)=>{e.endsWith(":")||(e+=":");const o=m.p;'
++	. 'return s=>{c.a.post(p.a.createMount,{fs:e,mountPoint:t,mountType:a,vfsOpt:n,mountOpt:r})'
++	. '.then(e=>{s({type:o,status:m.L,payload:e.data})},e=>{s({type:o,status:m.J,payload:e})}),s(d())}}';
++
++my $new = 'addMount:(e,t,a,n,r)=>{e.includes(":")||(e+=":");const o=m.p;'
++	. 'return s=>{c.a.post(p.a.mkdir,{fs:"/",remote:t.replace(/^\/+/,"")}).catch(()=>{})'
++	. '.then(()=>c.a.post(p.a.createMount,{fs:e,mountPoint:t,mountType:a,vfsOpt:n,mountOpt:r}))'
++	. '.then(e=>{s({type:o,status:m.L,payload:e.data})},e=>{s({type:o,status:m.J,payload:e})})'
++	. '.then(()=>s(d()))}}';
++
++sub count_of {
++	my ($haystack, $needle) = @_;
++	my ($count, $pos) = (0, 0);
++	while (($pos = index($haystack, $needle, $pos)) >= 0) {
++		$count++;
++		$pos += length $needle;
++	}
++	return $count;
++}
++
++sub slurp {
++	my ($file) = @_;
++	open(my $fh, '<:raw', $file) or die "ERROR: cannot read $file: $!\n";
++	local $/;
++	my $data = <$fh>;
++	close($fh);
++	return $data;
++}
++
++my (%old_hits, %new_hits);
++my @js_files = glob("$jsdir/*.js");
++for my $file (sort @js_files) {
++	my $data = slurp($file);
++	my $o = count_of($data, $old);
++	my $n = count_of($data, $new);
++	$old_hits{$file} = $o if $o;
++	$new_hits{$file} = $n if $n;
++}
++
++my @old_files = sort keys %old_hits;
++my @new_files = sort keys %new_hits;
++
++if (@old_files == 1 && $old_hits{$old_files[0]} == 1 && !@new_files) {
++	my $file = $old_files[0];
++	my $data = slurp($file);
++	my $pos = index($data, $old);
++	substr($data, $pos, length $old) = $new;
++	count_of($data, $old) == 0 && count_of($data, $new) == 1
++		or die "ERROR: replacement verification failed in $file\n";
++	open(my $fh, '>:raw', $file) or die "ERROR: cannot write $file: $!\n";
++	print $fh $data;
++	close($fh) or die "ERROR: cannot write $file: $!\n";
++	print "rclone-webui-react: patched mount dialog in $file\n";
++	exit 0;
++}
++
++if (!@old_files && @new_files == 1 && $new_hits{$new_files[0]} == 1) {
++	print "rclone-webui-react: mount dialog already patched in $new_files[0]\n";
++	exit 0;
++}
++
++print STDERR "ERROR: unexpected rclone-webui-react bundle\n";
++print STDERR "  original addMount: $_ x$old_hits{$_}\n" for @old_files;
++print STDERR "  patched addMount:  $_ x$new_hits{$_}\n" for @new_files;
++print STDERR "  (no match)\n" if !@old_files && !@new_files;
++exit 1;

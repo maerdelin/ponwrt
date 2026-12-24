@@ -1,0 +1,55 @@
+diff --git a/net/rclone/Makefile b/net/rclone/Makefile
+index 7a386e5..9f423f0 100644
+--- a/net/rclone/Makefile
++++ b/net/rclone/Makefile
+@@ -7,7 +7,7 @@ include $(TOPDIR)/rules.mk
+ 
+ PKG_NAME:=rclone
+ PKG_VERSION:=1.76.0
+-PKG_RELEASE:=1
++PKG_RELEASE:=2
+ 
+ PKG_SOURCE:=$(PKG_NAME)-$(PKG_VERSION).tar.gz
+ PKG_SOURCE_URL:=https://codeload.github.com/rclone/rclone/tar.gz/v$(PKG_VERSION)?
+diff --git a/net/rclone/files/rclone.init b/net/rclone/files/rclone.init
+index ea5a912..243129b 100755
+--- a/net/rclone/files/rclone.init
++++ b/net/rclone/files/rclone.init
+@@ -51,9 +51,25 @@ start_service() {
+ 	elif [ "${addr_type}" = "lan" ]; then
+ 		addr="$(uci get network.lan.ipaddr | cut -d' ' -f1)"
+ 	else
+-		addr=""
++		_err "Refusing to start: listen address type '${addr_type}' is not allowed for the root RC service, use 'lan' or 'local'."
++		return 1
+ 	fi
+ 	addr="${addr%/*}"
++	if [ -z "$addr" ]; then
++		_err "Refusing to start: no address found for listen address type '${addr_type}'."
++		return 1
++	fi
++
++	# The RC service runs as root, so never start it without credentials
++	# or with the default password shipped in /etc/config/rclone.
++	if [ -z "$username" ] || [ -z "$password" ]; then
++		_err 'Refusing to start: set the RC username and password in LuCI first.'
++		return 1
++	fi
++	if [ "$password" = "admin" ]; then
++		_err 'Refusing to start: change the default RC password in LuCI first.'
++		return 1
++	fi
+ 
+ 	local config_dir="${config_path%/*}"
+ 	[ -d "$config_dir" ] || mkdir -p "$config_dir"
+@@ -86,8 +102,8 @@ start_service() {
+ 	# procd_set_param pidfile /var/run/rclone.pid
+ 	procd_set_param respawn
+ 
+-	procd_set_param user rclone
+-	procd_set_param group rclone
++	# Run as root: mounts created through the RC API call fusermount3,
++	# which is not setuid on OpenWrt and fails for the rclone user.
+ 
+ 	procd_close_instance
+ }

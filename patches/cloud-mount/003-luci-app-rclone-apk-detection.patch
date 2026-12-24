@@ -1,0 +1,34 @@
+diff --git a/applications/luci-app-rclone/Makefile b/applications/luci-app-rclone/Makefile
+index 1c5b643..22f7e40 100644
+--- a/applications/luci-app-rclone/Makefile
++++ b/applications/luci-app-rclone/Makefile
+@@ -6,7 +6,7 @@ include $(TOPDIR)/rules.mk
+ 
+ PKG_NAME:=luci-app-rclone
+ PKG_VERSION:=1.4.1
+-PKG_RELEASE:=4
++PKG_RELEASE:=5
+ 
+ LUCI_TITLE:=LuCI support for Rclone
+ LUCI_DEPENDS:=+luci-compat +rclone-config \
+diff --git a/applications/luci-app-rclone/luasrc/model/cbi/rclone.lua b/applications/luci-app-rclone/luasrc/model/cbi/rclone.lua
+index 00de18d..7868072 100644
+--- a/applications/luci-app-rclone/luasrc/model/cbi/rclone.lua
++++ b/applications/luci-app-rclone/luasrc/model/cbi/rclone.lua
+@@ -1,7 +1,15 @@
+ require('luci.sys')
+ require('luci.util')
+ 
+-local ipkg = require('luci.model.ipkg')
++-- luci.model.ipkg is provided by luci-lib-ipkg (not a dependency) and only
++-- queries opkg. Detect installed packages from the apk/opkg file lists.
++local ipkg = {
++    installed = function(pkg)
++        local nfs = require 'nixio.fs'
++        return nfs.access('/lib/apk/packages/' .. pkg .. '.list')
++            or nfs.access('/usr/lib/opkg/info/' .. pkg .. '.list')
++    end
++}
+ 
+ local fs = require 'nixio.fs'
+ 

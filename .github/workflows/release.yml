@@ -266,6 +266,36 @@ jobs:
           echo "Verified legacy Rust feed: $packages_commit"
 
       # ============================================================
+      # 7a. Cloud mount package patches
+      # ============================================================
+
+      - name: Apply cloud mount package patches
+        shell: bash
+        env:
+          PATCH_COMMIT: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+
+          # The build tree was reset to upstream, so read the patches from
+          # the exact commit that started this workflow run.
+          if ! [[ "$PATCH_COMMIT" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "ERROR: invalid patch commit: $PATCH_COMMIT"
+            exit 1
+          fi
+          if ! git cat-file -e "${PATCH_COMMIT}^{commit}" 2>/dev/null; then
+            git fetch --no-tags origin "$PATCH_COMMIT"
+          fi
+          test "$(git rev-parse --verify "${PATCH_COMMIT}^{commit}")" = "$PATCH_COMMIT"
+
+          patch_root="$RUNNER_TEMP/cloud-mount-patches"
+          rm -rf "$patch_root"
+          mkdir -p "$patch_root"
+          git archive "$PATCH_COMMIT" patches/cloud-mount | tar -x -C "$patch_root"
+          echo "Patch source commit: $PATCH_COMMIT"
+          ls -l "$patch_root/patches/cloud-mount"
+          bash "$patch_root/patches/cloud-mount/apply.sh" "$(pwd)"
+
+      # ============================================================
       # 8. Verify third-party source packages
       # ============================================================
 
@@ -731,6 +761,18 @@ jobs:
           CONFIG_PACKAGE_libfuse3=y
           CONFIG_PACKAGE_fuse3-utils=y
           CONFIG_PACKAGE_rclone=m
+          CONFIG_PACKAGE_rclone-config=m
+          CONFIG_PACKAGE_rclone-webui-react=m
+          CONFIG_PACKAGE_rclone-ng=m
+          CONFIG_PACKAGE_luci-app-rclone=m
+          CONFIG_PACKAGE_luci-i18n-rclone-zh-cn=m
+
+          # ========================================================
+          # ZRAM SWAP
+          # ========================================================
+
+          CONFIG_PACKAGE_kmod-zram=y
+          CONFIG_PACKAGE_zram-swap=y
 
           EOF
 
@@ -1183,6 +1225,28 @@ jobs:
               grep -Fx "CONFIG_PACKAGE_${pkg}=y" .config
             fi
           done
+          # Rclone management components stay optional APKs as well.
+          for pkg in rclone-config rclone-webui-react rclone-ng luci-app-rclone luci-i18n-rclone-zh-cn; do
+            grep -Fx "CONFIG_PACKAGE_${pkg}=m" .config
+          done
+          grep -Fx 'CONFIG_PACKAGE_luci-compat=y' .config
+
+          echo "========== ZRAM swap =========="
+          for option in \
+            CONFIG_KERNEL_SWAP \
+            CONFIG_PACKAGE_kmod-zram \
+            CONFIG_PACKAGE_zram-swap \
+            CONFIG_PACKAGE_kmod-lib-lzo \
+            CONFIG_KERNEL_ZRAM_BACKEND_LZO \
+            CONFIG_KERNEL_ZRAM_DEF_COMP_LZORLE \
+            CONFIG_BUSYBOX_CONFIG_MKSWAP \
+            CONFIG_BUSYBOX_CONFIG_SWAPON \
+            CONFIG_BUSYBOX_CONFIG_SWAPOFF \
+            CONFIG_BUSYBOX_CONFIG_FEATURE_SWAPON_DISCARD \
+            CONFIG_BUSYBOX_CONFIG_FEATURE_SWAPON_PRI
+          do
+            grep -Fx "${option}=y" .config
+          done
 
           echo "=========================================="
           echo "ALL PRE-BUILD CHECKS PASSED"
@@ -1486,7 +1550,15 @@ jobs:
           # FUSE must be built in; Rclone must remain optional.
           test -x "$matched_root/usr/bin/fusermount3"
           test -x "$matched_root/usr/sbin/mount.fuse3"
-          for path in usr/bin/rclone; do
+          for path in \
+            usr/bin/rclone \
+            etc/init.d/rclone \
+            etc/config/rclone \
+            www/rclone-webui-react \
+            www/RcloneNg \
+            usr/lib/lua/luci/controller/rclone.lua \
+            usr/lib/lua/luci/model/cbi/rclone.lua
+          do
             test ! -e "$matched_root/$path" || {
               echo "ERROR: unexpectedly preinstalled: $path"
               exit 1
@@ -1496,6 +1568,28 @@ jobs:
           test -n "$(find "$matched_root/usr/lib" -name 'libfuse3.so*' -print -quit)"
           printf 'XG040GMD_VERIFIED_ROOTFS=%s\n' "$(realpath "$matched_root")" >> "$GITHUB_ENV"
           echo "FUSE is preinstalled; Rclone is not."
+
+          # ZRAM swap: kernel swap support, zram modules and the enabled
+          # native zram init script must all be in the device rootfs.
+          mapfile -t kernel_configs < <(
+            find build_dir -mindepth 4 -maxdepth 4 -type f \
+              -path 'build_dir/target-*/linux-airoha_an7581/linux-*/.config' \
+              -print 2>/dev/null || true
+          )
+          if [ "${#kernel_configs[@]}" -ne 1 ]; then
+            echo "ERROR: expected exactly one built AN7581 kernel .config"
+            printf '%s\n' "${kernel_configs[@]}"
+            exit 1
+          fi
+          grep -Fx 'CONFIG_SWAP=y' "${kernel_configs[0]}"
+          grep -Ex 'CONFIG_ZRAM=(y|m)' "${kernel_configs[0]}"
+          grep -Ex 'CONFIG_ZSMALLOC=(y|m)' "${kernel_configs[0]}"
+          find "$matched_root/lib/modules" -type f -name 'zram.ko*' -print | grep .
+          find "$matched_root/lib/modules" -type f -name 'zsmalloc.ko*' -print | grep .
+          grep -rlw zram "$matched_root/etc/modules.d"
+          test -x "$matched_root/etc/init.d/zram"
+          ls -l "$matched_root"/etc/rc.d/S*zram
+          echo "ZRAM swap is preinstalled and enabled."
 
           echo "=========================================="
           echo "NPU                 OK"
@@ -1734,7 +1828,9 @@ jobs:
           bundle="$scratch/xg040gmd-cloud-mount-apks"
           mkdir -p "$bundle"
           shopt -s nullglob
-          for pkg in kmod-fuse libfuse3 fuse3-utils rclone; do
+          for pkg in kmod-fuse libfuse3 fuse3-utils rclone \
+            rclone-config rclone-webui-react rclone-ng \
+            luci-app-rclone luci-i18n-rclone-zh-cn; do
             candidates=( "$all_packages/$pkg"-[0-9]*.apk )
             if [ "${#candidates[@]}" -ne 1 ]; then
               echo "ERROR: expected exactly one APK for $pkg"
@@ -1790,7 +1886,49 @@ jobs:
           apk_trial add --no-cache --no-scripts rclone
           verify_fuse_files
           test -x "$trial/usr/bin/rclone"
+          # The CLI alone must not pull in the service or any WebUI.
+          for path in etc/init.d/rclone www/rclone-webui-react www/RcloneNg; do
+            test ! -e "$trial/$path"
+          done
           echo "Built-in FUSE and signed offline Rclone installation checks passed."
+
+          # Full management stack from a clean device rootfs: LuCI page and
+          # translation must pull in both WebUIs, the service and the CLI.
+          rm -rf "$trial"
+          mkdir -p "$trial"
+          cp -a "$rootfs/." "$trial/"
+          apk_trial add --no-cache --no-scripts luci-app-rclone luci-i18n-rclone-zh-cn
+          verify_fuse_files
+          test -x "$trial/usr/bin/rclone"
+          test -x "$trial/etc/init.d/rclone"
+          test -s "$trial/etc/config/rclone"
+          test -s "$trial/www/rclone-webui-react/index.html"
+          test -d "$trial/www/RcloneNg"
+          test -s "$trial/usr/lib/lua/luci/controller/rclone.lua"
+          test -s "$trial/usr/lib/lua/luci/model/cbi/rclone.lua"
+          find "$trial/usr/lib/lua/luci/i18n" -name '*rclone*.zh-cn.lmo' -print | grep .
+
+          # The patched behaviour must be inside the shipped packages.
+          init="$trial/etc/init.d/rclone"
+          if grep -Eq 'procd_set_param (user|group)' "$init"; then
+            echo "ERROR: rclone service still drops to a non-root user"
+            exit 1
+          fi
+          grep -Fq 'Refusing to start: change the default RC password' "$init"
+          webui_js="$trial/www/rclone-webui-react/static/js"
+          test "$(grep -rlF 'e.includes(":")||(e+=":")' "$webui_js" | wc -l)" -eq 1
+          test "$(grep -rlF 'c.a.post(p.a.mkdir,{fs:"/",remote:' "$webui_js" | wc -l)" -eq 1
+          if grep -rqF 'e.endsWith(":")||(e+=":")' "$webui_js"; then
+            echo "ERROR: unpatched WebUI mount dialog"
+            exit 1
+          fi
+          cbi="$trial/usr/lib/lua/luci/model/cbi/rclone.lua"
+          if grep -Fq "require('luci.model.ipkg')" "$cbi"; then
+            echo "ERROR: LuCI Rclone page still requires luci.model.ipkg"
+            exit 1
+          fi
+          grep -Fq '/lib/apk/packages/' "$cbi"
+          echo "Signed offline Rclone management installation checks passed."
 
           for file in config.buildinfo feeds.buildinfo version.buildinfo; do
             test -s "$target_dir/$file"
@@ -1818,6 +1956,22 @@ jobs:
 
           Or install Rclone, including its FUSE dependencies:
             apk --no-network --repositories-file /dev/null --repository file:///tmp/xg040gmd-cloud-mount-apks/packages.adb add rclone
+
+          Or install the full Rclone management stack (LuCI page, RC service,
+          rclone-webui-react, RcloneNg and the CLI):
+            apk --no-network --repositories-file /dev/null --repository file:///tmp/xg040gmd-cloud-mount-apks/packages.adb add luci-app-rclone luci-i18n-rclone-zh-cn
+
+          Rclone RC service (LuCI > NAS > Rclone):
+          - It runs as root so that WebUI mounts can use FUSE.
+          - It refuses to start while the RC password is empty or still the
+            default "admin", and it only listens on the LAN or localhost
+            address. Check the reason with: logread -e rclone
+          - Open http://<router>/rclone-webui-react and log in with the RC
+            address http://<router>:5572 and the credentials set in LuCI.
+          - The WebUI creates a missing mountpoint directory before mounting.
+          - Mounts are kept in the RC process only; mount again after a
+            service restart or reboot.
+          - After upgrading, reload the WebUI page with Ctrl+F5.
 
           These commands use only the signed, same-build local index.
           Do not bypass signature checks or kernel version dependencies.
