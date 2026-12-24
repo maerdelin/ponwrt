@@ -11,7 +11,6 @@ set -euo pipefail
 
 root="${1:?usage: apply.sh <openwrt build root>}"
 patch_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-packages_commit="1b1c520da8b5249c6c902e42bf6685c21c5e4d55"
 
 cd "$root"
 
@@ -58,10 +57,9 @@ apply_patch() {
 
 echo "========== Cloud mount package patches =========="
 
-# Baseline: the pinned packages feed and the installed package links.
-test "$(git -C feeds/packages rev-parse HEAD)" = "$packages_commit" \
-	|| fail "feeds/packages is not at $packages_commit"
-echo "feeds/packages: $packages_commit"
+# Baseline: the feeds follow upstream, so the patches are checked against
+# the actual files (git apply --check and the source checks below).
+echo "feeds/packages: $(git -C feeds/packages rev-parse HEAD)"
 echo "feeds/luci:     $(git -C feeds/luci rev-parse HEAD)"
 for pkg in packages/rclone packages/rclone-webui-react packages/rclone-ng luci/luci-app-rclone; do
 	test -f "package/feeds/$pkg/Makefile" || fail "missing package/feeds/$pkg/Makefile"

@@ -252,18 +252,22 @@ jobs:
         run: |
           set -euo pipefail
 
-          # Pin packages before the upstream legacy Rust removal.
-          packages_commit="1b1c520da8b5249c6c902e42bf6685c21c5e4d55"
+          # The packages feed follows upstream master; it is not pinned.
           test "$(grep -c '^src-git packages https://github.com/immortalwrt/packages.git$' feeds.conf.default)" -eq 1
-          sed -i "s|^src-git packages https://github.com/immortalwrt/packages.git$|src-git packages https://github.com/immortalwrt/packages.git^${packages_commit}|" feeds.conf.default
           ./scripts/feeds update -a
-          test "$(git -C feeds/packages rev-parse HEAD)" = "$packages_commit"
-          for file in Makefile rust-package.mk rust-host-build.mk rust-values.mk; do
-            test -s "feeds/packages/lang/rust/$file"
-          done
           ./scripts/feeds install -a
-          test -s package/feeds/packages/rust/Makefile
-          echo "Verified legacy Rust feed: $packages_commit"
+
+          echo "========== Feed revisions =========="
+          for feed in $(sed -n 's/^src-git \([^ ]*\) .*/\1/p' feeds.conf.default); do
+            printf '%-18s %s\n' "$feed" "$(git -C "feeds/$feed" rev-parse HEAD)"
+          done
+          packages_head="$(git -C feeds/packages rev-parse HEAD)"
+          upstream_head="$(git ls-remote https://github.com/immortalwrt/packages.git refs/heads/master | cut -f1)" \
+            || upstream_head="unavailable"
+          echo "immortalwrt/packages master: $upstream_head"
+          if [ "$packages_head" != "$upstream_head" ]; then
+            echo "WARNING: immortalwrt/packages master moved after the feed update."
+          fi
 
       # ============================================================
       # 7a. Cloud mount package patches
@@ -294,6 +298,83 @@ jobs:
           echo "Patch source commit: $PATCH_COMMIT"
           ls -l "$patch_root/patches/cloud-mount"
           bash "$patch_root/patches/cloud-mount/apply.sh" "$(pwd)"
+
+      # ============================================================
+      # 7b. PON userspace Rust packages on the build system Rust
+      # ============================================================
+
+      - name: Adapt PON userspace Rust packages to the build system Rust
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          # immortalwrt/packages 3a9f8b5 removed lang/rust (rust/host,
+          # rust-package.mk, rust-values.mk): Rust packages build with the
+          # toolchain of the build system through include/rust-package.mk.
+          # airoha-ponctl and airoha-pon-daemons still include the removed
+          # file. Move exactly those lines to the current interface, and only
+          # while the feed still uses the removed one.
+          python3 <<'PY'
+          from pathlib import Path
+
+          legacy_include = "include $(TOPDIR)/feeds/packages/lang/rust/rust-package.mk\n"
+          current_include = "include $(INCLUDE_DIR)/rust-package.mk\n"
+
+          if Path("feeds/packages/lang/rust/rust-package.mk").exists():
+              print("feeds/packages still provides lang/rust; nothing to adapt.")
+              raise SystemExit(0)
+          if not Path("include/rust-package.mk").is_file():
+              raise SystemExit("ERROR: include/rust-package.mk is missing.")
+
+          for name in ("airoha-ponctl", "airoha-pon-daemons"):
+              path = Path("feeds/pon_userspace") / name / "Makefile"
+              data = path.read_text()
+
+              if legacy_include not in data:
+                  if current_include in data and "rust/host" not in data:
+                      print(f"{path}: already uses include/rust-package.mk")
+                      continue
+                  raise SystemExit(f"ERROR: unexpected Rust setup in {path}")
+
+              # include/rust-package.mk runs cargo offline from a vendor
+              # tarball. These packages build from local sources without one,
+              # so crates locked in Cargo.lock are fetched, as before.
+              lock = (path.parent / "src" / "Cargo.lock").read_text()
+              online = 'source = "registry+' in lock
+              new_include = current_include
+              if online:
+                  new_include += (
+                      "# No vendor tarball: fetch the crates locked in Cargo.lock.\n"
+                      "CARGO_PKG_ARGS:=$(filter-out --offline,$(CARGO_PKG_ARGS))\n"
+                  )
+
+              replacements = [
+                  ("PKG_BUILD_DEPENDS:=rust/host\n", ""),
+                  (legacy_include, new_include),
+                  ("$(RUST_ARCH_DEPENDS)", "$(RUST_PKG_DEPENDS)"),
+              ]
+              for old, new in replacements:
+                  count = data.count(old)
+                  if count != 1:
+                      raise SystemExit(
+                          f"ERROR: expected one {old.strip()!r} in {path}, found {count}"
+                      )
+                  data = data.replace(old, new, 1)
+
+              path.write_text(data)
+              print(f"{path}: adapted" + (" (crates fetched online)" if online else ""))
+          PY
+
+          # Re-index the feed: the Makefiles must now parse without errors.
+          index_log="$(./scripts/feeds update -i pon_userspace 2>&1)"
+          printf '%s\n' "$index_log"
+          if grep -q 'please fix feeds/pon_userspace/' <<<"$index_log"; then
+            echo "ERROR: PON userspace package metadata is still broken."
+            exit 1
+          fi
+          grep -Hn -e 'rust' -e 'CARGO_PKG_ARGS' \
+            feeds/pon_userspace/airoha-ponctl/Makefile \
+            feeds/pon_userspace/airoha-pon-daemons/Makefile
 
       # ============================================================
       # 8. Verify third-party source packages
@@ -776,6 +857,22 @@ jobs:
 
           EOF
 
+          # Rust packages (airoha-ponctl, airoha-pond) need the Rust toolchain
+          # of the build system now that the packages feed has no rust/host.
+          # OpenWrt made the prebuilt toolchain the default in 586a93f8 and
+          # kernel Rust EXPERIMENTAL-only in 6fff7973. While this tree still
+          # defaults to None, select the same, so the kernel stays unchanged.
+          if grep -Eq '^[[:space:]]*default RUST_TOOLCHAIN_NONE[[:space:]]*$' toolchain/Config.in; then
+            cat >> /tmp/xg040gmd.config <<'EOF'
+          CONFIG_RUST_TOOLCHAINOPTS=y
+          CONFIG_RUST_TOOLCHAIN_PREBUILT=y
+          # CONFIG_KERNEL_RUST is not set
+          EOF
+            echo "Rust toolchain: prebuilt (this tree defaults to None)."
+          else
+            echo "Rust toolchain: default of this tree."
+          fi
+
       # ============================================================
       # 14. Merge config + dynamically keep ONE target only
       # ============================================================
@@ -1248,6 +1345,16 @@ jobs:
             grep -Fx "${option}=y" .config
           done
 
+          echo "========== Rust toolchain of the build system =========="
+          # The packages feed no longer ships rust/host, so Rust packages
+          # need this toolchain; kernel Rust must stay off.
+          grep -Fx 'CONFIG_USE_RUST_TOOLCHAIN=y' .config
+          grep -E '^CONFIG_USE_RUST_(BUILD|PREBUILT|HOST)=y$' .config
+          if grep -Fxq 'CONFIG_KERNEL_RUST=y' .config; then
+            echo "ERROR: kernel Rust must stay disabled."
+            exit 1
+          fi
+
           echo "=========================================="
           echo "ALL PRE-BUILD CHECKS PASSED"
           echo "=========================================="
@@ -1549,7 +1656,8 @@ jobs:
 
           # FUSE must be built in; Rclone must remain optional.
           test -x "$matched_root/usr/bin/fusermount3"
-          test -x "$matched_root/usr/sbin/mount.fuse3"
+          # fuse3 installs mount.fuse3 into /sbin since packages bca2e16.
+          test -x "$matched_root/sbin/mount.fuse3" || test -x "$matched_root/usr/sbin/mount.fuse3"
           for path in \
             usr/bin/rclone \
             etc/init.d/rclone \
@@ -1590,6 +1698,11 @@ jobs:
           test -x "$matched_root/etc/init.d/zram"
           ls -l "$matched_root"/etc/rc.d/S*zram
           echo "ZRAM swap is preinstalled and enabled."
+
+          # PON userspace, built with the Rust toolchain of the build system.
+          test -x "$matched_root/usr/sbin/ponctl"
+          test -x "$matched_root/usr/sbin/airoha-pond"
+          echo "PON userspace Rust binaries present."
 
           echo "=========================================="
           echo "NPU                 OK"
@@ -1869,7 +1982,7 @@ jobs:
 
           verify_fuse_files() {
             test -x "$trial/usr/bin/fusermount3"
-            test -x "$trial/usr/sbin/mount.fuse3"
+            test -x "$trial/sbin/mount.fuse3" || test -x "$trial/usr/sbin/mount.fuse3"
             test -n "$(find "$trial/lib/modules" -type f -name 'fuse.ko*' -print -quit)"
             test -n "$(find "$trial/usr/lib" -name 'libfuse3.so*' -print -quit)"
           }
